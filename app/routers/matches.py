@@ -787,7 +787,7 @@ async def list_matches(
         def team_name(team):
             if team.name and team.name.upper() != "TBD":
                 return team.name
-            return " + ".join(mem.player.username for mem in team.members)
+            return " + ".join(mem.player.username for mem in team.members) or "TBD"
 
         a_name = team_name(m.team_a)
         b_name = team_name(m.team_b)
@@ -825,7 +825,7 @@ async def get_match(match_id: uuid.UUID, request: Request, db: AsyncSession = De
     def team_name(team):
         if team.name and team.name.upper() != "TBD":
             return team.name
-        return " + ".join(mem.player.username for mem in team.members)
+        return " + ".join(mem.player.username for mem in team.members) or "TBD"
 
     a_name = team_name(match.team_a)
     b_name = team_name(match.team_b)

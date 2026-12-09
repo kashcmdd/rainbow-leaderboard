@@ -50,7 +50,7 @@ async def get_activity(limit: int = Query(20, ge=1, le=50), db: AsyncSession = D
             if team and team.name and team.name.upper() != "TBD":
                 return team.name
             if team:
-                return " + ".join(mem.player.username for mem in team.members)
+                return " + ".join(mem.player.username for mem in team.members) or "TBD"
             return "Unknown"
 
         a_name = team_name(m.team_a)

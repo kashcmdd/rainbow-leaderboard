@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import func, or_, select
 from sqlalchemy import update as sa_update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -51,6 +52,16 @@ def _reset_rating(rating: Rating) -> None:
     rating.rd = settings.starting_rd
     rating.volatility = settings.starting_volatility
     rating.rd_updated_at = datetime.now(timezone.utc)
+
+
+def _uuid_list(values) -> list[uuid.UUID]:
+    parsed = []
+    for value in values:
+        try:
+            parsed.append(uuid.UUID(str(value)))
+        except (ValueError, TypeError):
+            raise HTTPException(status_code=400, detail=f"Invalid player id: {value}") from None
+    return parsed
 
 
 async def _discard_matches(db: AsyncSession, matches) -> None:
@@ -247,7 +258,7 @@ async def delete_match(match_id: uuid.UUID, db: AsyncSession = Depends(get_db), 
 
 @router.post("/bulk/reset-stats")
 async def bulk_reset_stats(body: dict, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect)):
-    player_ids = [uuid.UUID(pid) for pid in body.get("player_ids", [])]
+    player_ids = _uuid_list(body.get("player_ids", []))
     for pid in player_ids:
         team_ids = select(TeamMember.team_id).where(TeamMember.player_id == pid)
         matches = (await db.execute(
@@ -265,12 +276,11 @@ async def bulk_reset_stats(body: dict, db: AsyncSession = Depends(get_db), admin
 
 @router.post("/bulk/delete")
 async def bulk_delete_players(body: dict, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect)):
-    player_ids = body.get("player_ids", [])
-    for pid_str in player_ids:
-        pid = uuid.UUID(pid_str)
+    player_ids = _uuid_list(body.get("player_ids", []))
+    for pid in player_ids:
         player = await db.get(Player, pid)
         if player:
-            await _log_audit(db, admin_user, "bulk_delete_player", target_id=pid_str, target_name=player.username)
+            await _log_audit(db, admin_user, "bulk_delete_player", target_id=pid, target_name=player.username)
             await db.delete(player)
     await db.commit()
     return {"status": "ok", "deleted_count": len(player_ids)}
@@ -278,13 +288,12 @@ async def bulk_delete_players(body: dict, db: AsyncSession = Depends(get_db), ad
 
 @router.post("/bulk/clear-avatar")
 async def bulk_clear_avatar(body: dict, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect)):
-    player_ids = body.get("player_ids", [])
-    for pid_str in player_ids:
-        pid = uuid.UUID(pid_str)
+    player_ids = _uuid_list(body.get("player_ids", []))
+    for pid in player_ids:
         player = await db.get(Player, pid)
         if player:
             player.avatar_url = None
-            await _log_audit(db, admin_user, "clear_avatar", target_id=pid_str, target_name=player.username)
+            await _log_audit(db, admin_user, "clear_avatar", target_id=pid, target_name=player.username)
     await db.commit()
     return {"status": "ok", "cleared_count": len(player_ids)}
 
@@ -502,9 +511,8 @@ async def list_seasons(db: AsyncSession = Depends(get_db), _: dict = Depends(req
 
 
 @router.get("/seasons/{season_id}")
-async def get_season(season_id: str, db: AsyncSession = Depends(get_db), _: dict = Depends(require_admin)):
-    sid = uuid.UUID(season_id)
-    season = await db.get(Season, sid)
+async def get_season(season_id: uuid.UUID, db: AsyncSession = Depends(get_db), _: dict = Depends(require_admin)):
+    season = await db.get(Season, season_id)
     if not season:
         raise HTTPException(status_code=404, detail="Season not found")
 
@@ -583,21 +591,28 @@ async def admin_set_notes(player_id: uuid.UUID, body: NotesUpdate, db: AsyncSess
 
 
 @router.post("/players/import")
-async def admin_import_players(file: UploadFile = File(...), db: AsyncSession = Depends(get_db), _: dict = Depends(require_admin), __: None = Depends(csrf_protect)):
+async def admin_import_players(file: UploadFile = File(...), db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), __: None = Depends(csrf_protect)):
     if not file.filename or not file.filename.endswith(".csv"):
         raise HTTPException(status_code=400, detail="Only .csv files accepted")
     contents = await file.read()
     text = contents.decode("utf-8-sig")
     reader = csv.reader(io.StringIO(text))
+    rows = list(reader)
+    # A header row ("username") is not a player.
+    if rows and rows[0] and rows[0][0].strip().lower() in ("username", "name", "player"):
+        rows = rows[1:]
     created = 0
     skipped = 0
     errors = []
     seen = set()
-    for row in reader:
+    for row in rows:
         if not row:
             continue
         username = row[0].strip()
         if not username:
+            continue
+        if len(username) > 64:
+            errors.append(f"{username[:40]}…: longer than 64 characters")
             continue
         if username.lower() in seen:
             skipped += 1
@@ -607,11 +622,15 @@ async def admin_import_players(file: UploadFile = File(...), db: AsyncSession = 
         if existing.scalar_one_or_none():
             skipped += 1
             continue
+        # A savepoint keeps one bad row from rolling back the whole file.
         try:
-            db.add(Player(username=username))
+            async with db.begin_nested():
+                db.add(Player(username=username))
+                await db.flush()
             created += 1
-        except Exception as e:
-            errors.append(f"{username}: {str(e)}")
+        except IntegrityError:
+            errors.append(f"{username}: already exists")
+    await _log_audit(db, admin_user, "import_players", details=f"{created} created, {skipped} skipped")
     await db.commit()
     return {"created": created, "skipped": skipped, "errors": errors}
 

@@ -42,7 +42,7 @@ async def run_season_autoclose():
                 )
             )).scalars().all()
             for season in due:
-                await close_season(db, season.name, "Scheduler", "system")
+                await close_season(db, season.name, "Scheduler", "system", season=season)
     except Exception as e:
         logger.error("Season auto-close job failed: %s", e, exc_info=True)
 

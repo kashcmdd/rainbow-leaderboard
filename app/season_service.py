@@ -13,10 +13,14 @@ async def close_season(
     name: str,
     actor_name: str = "Scheduler",
     actor_id: str = "system",
+    season: Season | None = None,
 ) -> dict:
     """Snapshot the active 1v1 season, archive it, and start the next one."""
-    result = await db.execute(select(Season).where(Season.status == "active").limit(1))
-    current = result.scalar_one_or_none()
+    if season is not None:
+        current = season
+    else:
+        result = await db.execute(select(Season).where(Season.status == "active").limit(1))
+        current = result.scalar_one_or_none()
     if not current:
         current = Season(name=name, status="active")
         db.add(current)

@@ -1,7 +1,9 @@
 import math
 import uuid
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import delete as sa_delete
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -9,8 +11,19 @@ from sqlalchemy.orm import selectinload
 from app.csrf import csrf_protect
 from app.database import get_db
 from app.deps import require_admin
-from app.models import AuditLog, Match, Player, Rating, Team, TeamMember, Tournament, TournamentParticipant
-from app.ranks import get_rank
+from app.models import (
+    AuditLog,
+    Match,
+    Player,
+    Rating,
+    RatingHistory,
+    Team,
+    TeamMember,
+    Tournament,
+    TournamentParticipant,
+)
+from app.ranks import get_rank, recalculate_top_positions
+from app.routers.matches import _apply_result, _validate_scores, reverse_match_result
 
 router = APIRouter(prefix="/api/tournaments", tags=["tournaments"])
 
@@ -31,52 +44,57 @@ async def _log_audit(db, admin_user, action, target_id=None, target_name=None, d
 
 
 
-async def _sync_bracket(db: AsyncSession, tournament_id) -> bool:
-    """Fill empty next-round slots from completed feeder matches.
+async def _advance_winner(db: AsyncSession, match: Match) -> bool:
+    """Put a match winner into its next-round slot.
 
-    Reporting a tournament match through the normal match path used to leave
-    the following round's placeholder teams empty, so the bracket showed TBD
-    forever. This is idempotent and only copies winners into empty slots.
-    Feeders are paired by sorted position, which avoids assuming whether the
-    bracket positions are zero- or one-based.
+    Slots are addressed by bracket position (feeder positions 2p and 2p+1),
+    so byes - which create no round-one match - cannot shift the pairing.
+    The slot is replaced rather than filled, so a corrected result does not
+    leave the previous winner behind.
     """
+    if not match.winner_team_id or match.bracket_round is None:
+        return False
+    position = match.bracket_position or 0
+    next_match = (await db.execute(
+        select(Match).where(
+            Match.tournament_id == match.tournament_id,
+            Match.bracket_round == match.bracket_round + 1,
+            Match.bracket_position == position // 2,
+        )
+    )).scalar_one_or_none()
+    if not next_match:
+        return False
+
+    target_team_id = next_match.team_a_id if position % 2 == 0 else next_match.team_b_id
+    members = (await db.execute(
+        select(TeamMember).where(TeamMember.team_id == match.winner_team_id)
+    )).scalars().all()
+    if not members:
+        return False
+
+    await db.execute(sa_delete(TeamMember).where(TeamMember.team_id == target_team_id))
+    for member in members:
+        db.add(TeamMember(team_id=target_team_id, player_id=member.player_id))
+    target_team = await db.get(Team, target_team_id)
+    if target_team and (target_team.name or "").upper() == "TBD":
+        target_team.name = None
+    return True
+
+
+async def _sync_bracket(db: AsyncSession, tournament_id) -> bool:
+    """Advance every decided feeder in a bracket, oldest round first."""
     matches = (await db.execute(
         select(Match).where(
             Match.tournament_id == tournament_id,
             Match.bracket_round.isnot(None),
         )
     )).scalars().all()
-    by_round = {}
-    for m in matches:
-        by_round.setdefault(m.bracket_round, []).append(m)
-    for rnd in by_round:
-        by_round[rnd].sort(key=lambda m: m.bracket_position or 0)
+    matches.sort(key=lambda m: (m.bracket_round or 0, m.bracket_position or 0))
 
     changed = False
-    for rnd in sorted(by_round):
-        if rnd <= 1:
-            continue
-        previous = by_round.get(rnd - 1, [])
-        for index, m in enumerate(by_round[rnd]):
-            feeders = previous[index * 2:index * 2 + 2]
-            for side, feeder in zip(("a", "b"), feeders, strict=False):
-                target_team_id = m.team_a_id if side == "a" else m.team_b_id
-                if not target_team_id or not feeder or not feeder.winner_team_id:
-                    continue
-                existing = (await db.execute(
-                    select(TeamMember.id).where(TeamMember.team_id == target_team_id).limit(1)
-                )).scalars().first()
-                if existing:
-                    continue
-                members = (await db.execute(
-                    select(TeamMember).where(TeamMember.team_id == feeder.winner_team_id)
-                )).scalars().all()
-                target_team = await db.get(Team, target_team_id)
-                if target_team and (target_team.name or "").upper() == "TBD":
-                    target_team.name = None
-                for member in members:
-                    db.add(TeamMember(team_id=target_team_id, player_id=member.player_id))
-                    changed = True
+    for match in matches:
+        if match.winner_team_id and await _advance_winner(db, match):
+            changed = True
     return changed
 
 
@@ -146,10 +164,6 @@ async def get_tournament(tournament_id: uuid.UUID, db: AsyncSession = Depends(ge
             "rank_color": rank[1],
         })
 
-    if await _sync_bracket(db, tournament_id):
-        await db.commit()
-        t = await db.get(Tournament, tid)
-
     matches = (await db.execute(
         select(Match)
         .where(Match.tournament_id == tournament_id)
@@ -217,7 +231,10 @@ async def add_tournament_players(tournament_id: uuid.UUID, body: dict, db: Async
 
     player_ids = body.get("player_ids", [])
     for pid_str in player_ids:
-        pid = uuid.UUID(pid_str)
+        try:
+            pid = uuid.UUID(str(pid_str))
+        except (ValueError, TypeError):
+            raise HTTPException(status_code=400, detail=f"Invalid player id: {pid_str}") from None
         player = await db.get(Player, pid)
         if not player:
             continue
@@ -326,6 +343,7 @@ async def start_tournament(tournament_id: uuid.UUID, db: AsyncSession = Depends(
             team_b_id=team_b.id,
             score_a=0,
             score_b=0,
+            status="scheduled",
         )
         db.add(match_entry)
         await db.flush()
@@ -347,6 +365,7 @@ async def start_tournament(tournament_id: uuid.UUID, db: AsyncSession = Depends(
                 team_b_id=tb.id,
                 score_a=0,
                 score_b=0,
+                status="scheduled",
             )
             db.add(placeholder)
             await db.flush()
@@ -381,29 +400,54 @@ async def report_tournament_match(tournament_id: uuid.UUID, body: dict, db: Asyn
     score_b = body.get("score_b", 0)
     if not match_id:
         raise HTTPException(status_code=400, detail="match_id required")
-
-    match = await db.get(Match, uuid.UUID(match_id))
-    if not match or match.tournament_id != tournament_id:
-        raise HTTPException(status_code=404, detail="Match not found in this tournament")
-
+    try:
+        mid = uuid.UUID(str(match_id))
+    except (ValueError, TypeError):
+        raise HTTPException(status_code=400, detail="Invalid match id") from None
+    if not isinstance(score_a, int) or not isinstance(score_b, int):
+        raise HTTPException(status_code=400, detail="Scores must be integers")
+    _validate_scores(score_a, score_b)
     if score_a == score_b:
         raise HTTPException(status_code=400, detail="Scores cannot be tied")
 
+    match = (await db.execute(
+        select(Match)
+        .options(
+            selectinload(Match.team_a).selectinload(Team.members).selectinload(TeamMember.player),
+            selectinload(Match.team_b).selectinload(Team.members).selectinload(TeamMember.player),
+        )
+        .where(Match.id == mid)
+    )).scalar_one_or_none()
+    if not match or match.tournament_id != tournament_id:
+        raise HTTPException(status_code=404, detail="Match not found in this tournament")
+
+    team_a_players = [m.player for m in match.team_a.members if m.player]
+    team_b_players = [m.player for m in match.team_b.members if m.player]
+    if not team_a_players or not team_b_players:
+        raise HTTPException(status_code=400, detail="Both slots need players before reporting a result")
+
+    # A corrected result withdraws its old points first, like an admin edit.
+    if match.status == "confirmed":
+        await reverse_match_result(db, match)
+
+    winner = "a" if score_a > score_b else "b"
     match.score_a = score_a
     match.score_b = score_b
-    match.winner_team_id = match.team_a_id if score_a > score_b else match.team_b_id
+    match.winner_team_id = match.team_a_id if winner == "a" else match.team_b_id
+    match.status = "confirmed"
+    match.confirmed_at = datetime.now(timezone.utc)
+    match.confirmed_by = admin_user["username"]
 
-    # Advance the winner through the bracket. Pairing by sorted position keeps
-    # this correct for both zero- and one-based bracket positions.
-    next_round = (match.bracket_round or 1) + 1
-    all_tmt_matches = await db.execute(
+    await _apply_result(db, match, team_a_players, team_b_players, winner)
+    await db.flush()
+
+    all_m = (await db.execute(
         select(Match).where(Match.tournament_id == tournament_id, Match.bracket_round.isnot(None))
-    )
-    all_m = all_tmt_matches.scalars().all()
+    )).scalars().all()
     total_rounds = max((m.bracket_round or 0) for m in all_m) if all_m else 0
 
+    next_round = (match.bracket_round or 1) + 1
     if next_round <= total_rounds:
-        await db.flush()
         await _sync_bracket(db, tid)
     else:
         # Final match completed
@@ -416,6 +460,10 @@ async def report_tournament_match(tournament_id: uuid.UUID, body: dict, db: Asyn
 
     await _log_audit(db, admin_user, "report_tournament_match", target_name=t.name, details=f"Match {match_id}: {score_a}-{score_b}")
     await db.commit()
+
+    if match.format == "1v1":
+        await recalculate_top_positions(db)
+        await db.commit()
     return {"status": "ok"}
 
 
@@ -467,7 +515,32 @@ async def delete_tournament(tournament_id: uuid.UUID, db: AsyncSession = Depends
     t = await db.get(Tournament, tid)
     if not t:
         raise HTTPException(status_code=404, detail="Tournament not found")
+
+    # Bracket matches default to ON DELETE SET NULL, which would leave phantom
+    # 0-0 results on the public ladder. Remove them and their shell teams.
+    matches = (await db.execute(
+        select(Match)
+        .options(selectinload(Match.team_a), selectinload(Match.team_b))
+        .where(Match.tournament_id == tid)
+    )).scalars().all()
+    team_ids = set()
+    for match in matches:
+        await reverse_match_result(db, match)
+        await db.execute(sa_delete(RatingHistory).where(RatingHistory.match_id == match.id))
+        team_ids.update({match.team_a_id, match.team_b_id})
+        await db.delete(match)
+
+    for team_id in team_ids:
+        if not team_id:
+            continue
+        await db.execute(sa_delete(TeamMember).where(TeamMember.team_id == team_id))
+        await db.execute(sa_delete(Rating).where(Rating.team_id == team_id))
+        await db.execute(sa_delete(Team).where(Team.id == team_id))
+
     await db.delete(t)
     await _log_audit(db, admin_user, "delete_tournament", target_name=t.name)
     await db.commit()
+    if t.format == "1v1":
+        await recalculate_top_positions(db)
+        await db.commit()
     return {"status": "deleted"}

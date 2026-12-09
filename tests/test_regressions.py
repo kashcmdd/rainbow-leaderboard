@@ -321,3 +321,150 @@ class TestResets:
             rating = await _rating(client, name)
             assert rating["elo"] == settings.starting_elo, (name, rating)
             assert rating["matches_played"] == 0, (name, rating)
+
+
+async def _start_tournament(client, admin_headers, name, player_names):
+    t = await client.post("/api/tournaments", json={"name": name, "format": "1v1"}, headers=admin_headers)
+    assert t.status_code == 200, t.text
+    tid = t.json()["id"]
+    ids = [(await _player(client, admin_headers, n))["id"] for n in player_names]
+    r = await client.post(f"/api/tournaments/{tid}/add-players", json={"player_ids": ids}, headers=admin_headers)
+    assert r.status_code == 200, r.text
+    r = await client.post(f"/api/tournaments/{tid}/start", headers=admin_headers)
+    assert r.status_code == 200, r.text
+    return tid
+
+
+class TestTournaments:
+    async def test_unplayed_bracket_is_not_a_public_match(self, client, admin_headers, admin_allowlist):
+        await _start_tournament(client, admin_headers, "Silent Cup", [f"sil{i}" for i in range(4)])
+        assert (await client.get("/api/matches")).json() == []
+
+    async def test_bye_bracket_advances_the_only_real_match(self, client, admin_headers, admin_allowlist):
+        tid = await _start_tournament(client, admin_headers, "Bye Cup", [f"bye{i}" for i in range(5)])
+        detail = (await client.get(f"/api/tournaments/{tid}")).json()
+        round1 = [m for m in detail["matches"] if m["round"] == 1]
+        assert len(round1) == 1, round1
+
+        r = await client.post(f"/api/tournaments/{tid}/report-match",
+                              json={"match_id": round1[0]["id"], "score_a": 13, "score_b": 7},
+                              headers=admin_headers)
+        assert r.status_code == 200, r.text
+
+        detail = (await client.get(f"/api/tournaments/{tid}")).json()
+        played = next(m for m in detail["matches"] if m["round"] == 1)
+        assert played["winner_name"]
+        second_round = [m for m in detail["matches"] if m["round"] == 2]
+        slots = {second_round[0]["team_a_name"], second_round[0]["team_b_name"],
+                 second_round[1]["team_a_name"], second_round[1]["team_b_name"]}
+        assert played["winner_name"] in slots, (played, second_round)
+        assert "TBD" not in (second_round[1]["team_a_name"], second_round[1]["team_b_name"])
+
+        public = (await client.get("/api/matches")).json()
+        assert len(public) == 1 and public[0]["status"] == "confirmed", public
+
+    async def test_tournament_result_moves_the_rating(self, client, admin_headers, admin_allowlist):
+        tid = await _start_tournament(client, admin_headers, "Rated Cup", [f"rate{i}" for i in range(4)])
+        detail = (await client.get(f"/api/tournaments/{tid}")).json()
+        match = next(m for m in detail["matches"] if m["round"] == 1)
+        r = await client.post(f"/api/tournaments/{tid}/report-match",
+                              json={"match_id": match["id"], "score_a": 13, "score_b": 2},
+                              headers=admin_headers)
+        assert r.status_code == 200, r.text
+        detail = (await client.get(f"/api/tournaments/{tid}")).json()
+        winner = next(m for m in detail["matches"] if m["round"] == 1)["winner_name"]
+        rating = await _rating(client, winner)
+        assert rating["matches_played"] == 1, rating
+        assert rating["elo"] > settings.starting_elo, rating
+
+    async def test_correcting_a_result_moves_the_advanced_team(self, client, admin_headers, admin_allowlist):
+        tid = await _start_tournament(client, admin_headers, "Correction Cup", [f"cor{i}" for i in range(4)])
+        detail = (await client.get(f"/api/tournaments/{tid}")).json()
+        match = next(m for m in detail["matches"] if m["round"] == 1 and m["position"] == 0)
+
+        assert (await client.post(f"/api/tournaments/{tid}/report-match",
+                                  json={"match_id": match["id"], "score_a": 13, "score_b": 5},
+                                  headers=admin_headers)).status_code == 200
+        detail = (await client.get(f"/api/tournaments/{tid}")).json()
+        first_winner = next(m for m in detail["matches"] if m["id"] == match["id"])["winner_name"]
+        final = next(m for m in detail["matches"] if m["round"] == 2)
+        assert final["team_a_name"] == first_winner, final
+
+        assert (await client.post(f"/api/tournaments/{tid}/report-match",
+                                  json={"match_id": match["id"], "score_a": 5, "score_b": 13},
+                                  headers=admin_headers)).status_code == 200
+        detail = (await client.get(f"/api/tournaments/{tid}")).json()
+        new_winner = next(m for m in detail["matches"] if m["id"] == match["id"])["winner_name"]
+        assert new_winner != first_winner
+        final = next(m for m in detail["matches"] if m["round"] == 2)
+        assert final["team_a_name"] == new_winner, final
+
+    async def test_deleting_a_tournament_clears_its_matches_and_points(self, client, admin_headers, admin_allowlist):
+        tid = await _start_tournament(client, admin_headers, "Doomed Cup", [f"doom{i}" for i in range(4)])
+        detail = (await client.get(f"/api/tournaments/{tid}")).json()
+        match = next(m for m in detail["matches"] if m["round"] == 1)
+        await client.post(f"/api/tournaments/{tid}/report-match",
+                          json={"match_id": match["id"], "score_a": 13, "score_b": 0}, headers=admin_headers)
+        detail = (await client.get(f"/api/tournaments/{tid}")).json()
+        winner = next(m for m in detail["matches"] if m["id"] == match["id"])["winner_name"]
+        assert (await _rating(client, winner))["matches_played"] == 1
+
+        r = await client.delete(f"/api/tournaments/{tid}", headers=admin_headers)
+        assert r.status_code == 200, r.text
+        assert (await client.get("/api/matches")).json() == []
+        assert (await _rating(client, winner))["matches_played"] == 0
+
+
+class TestTeamRosterGuard:
+    async def test_roster_cannot_change_while_a_match_is_pending(self, client, admin_headers, admin_allowlist):
+        cap = await _player(client, admin_headers, "rg-cap")
+        mate = await _player(client, admin_headers, "rg-mate")
+        opp1 = await _player(client, admin_headers, "rg-opp1")
+        opp2 = await _player(client, admin_headers, "rg-opp2")
+        for player, discord in ((cap, "940001"), (mate, "940002"), (opp1, "940003"), (opp2, "940004")):
+            await client.patch(f"/api/players/{player['id']}", json={"discord_id": discord}, headers=admin_headers)
+
+        team = await client.post("/api/teams", json={
+            "format": "2v2",
+            "name": "Roster Guard",
+            "player_ids": [cap["id"], mate["id"]],
+        }, headers=admin_headers)
+        assert team.status_code == 200, team.text
+        team_id = team.json()["id"]
+
+        reporter = _client_for("940001", "rg-cap")
+        try:
+            rep = await reporter.post("/api/matches", json={
+                "format": "2v2",
+                "team_a_player_names": ["rg-cap", "rg-mate"],
+                "team_b_player_names": ["rg-opp1", "rg-opp2"],
+                "score_a": 5, "score_b": 2,
+            }, headers={"X-CSRF-Token": await _csrf(reporter)})
+            assert rep.status_code == 200, rep.text
+            assert rep.json()["status"] == "pending"
+        finally:
+            await reporter.aclose()
+
+        blocked = await client.patch(f"/api/teams/{team_id}",
+                                     json={"player_ids": [cap["id"], opp1["id"]]}, headers=admin_headers)
+        assert blocked.status_code == 409, blocked.text
+
+        # A no-op roster update is still allowed.
+        same = await client.patch(f"/api/teams/{team_id}",
+                                  json={"player_ids": [cap["id"], mate["id"]]}, headers=admin_headers)
+        assert same.status_code == 200, same.text
+
+
+class TestImport:
+    async def test_bad_rows_do_not_abort_the_file(self, client, admin_headers, admin_allowlist):
+        csv = "username\nimport-a\n" + ("x" * 70) + "\nimport-a\n"
+        r = await client.post(
+            "/api/admin/players/import",
+            files={"file": ("players.csv", csv, "text/csv")},
+            headers={"X-CSRF-Token": admin_headers["X-CSRF-Token"]},
+        )
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["created"] == 1, body
+        assert body["skipped"] == 1, body
+        assert body["errors"], body

@@ -52,8 +52,11 @@ async def compare_players(
     player2: str = Query(...),
     db: AsyncSession = Depends(get_db),
 ):
-    p1_id = uuid.UUID(player1)
-    p2_id = uuid.UUID(player2)
+    try:
+        p1_id = uuid.UUID(player1)
+        p2_id = uuid.UUID(player2)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="player1 and player2 must be player ids") from None
 
     async def _player_data(player_id):
         result = await db.execute(

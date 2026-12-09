@@ -568,12 +568,23 @@ function wireMatchEdit() {
     $('matchEditConfirm').onclick = async () => {
       const scoreA = parseInt($('matchScoreA').value);
       const scoreB = parseInt($('matchScoreB').value);
-      const winner = $('matchWinner').value;
       if (isNaN(scoreA) || isNaN(scoreB)) { toast('Enter valid scores.','error'); return; }
+      if (scoreA === scoreB) { toast('A match needs a winner.','error'); return; }
+      // The winner follows the score; the server rejects a mismatch.
+      const winner = scoreA > scoreB ? 'a' : 'b';
+      $('matchWinner').value = winner;
       const r = await window.apiFetch('/api/admin/matches/'+id, {method:'PATCH', headers:{'Content-Type':'application/json'}, body:JSON.stringify({score_a:scoreA, score_b:scoreB, winner})});
       if (r.ok) { toast('Match updated.','success'); $('matchEditModal').classList.add('hidden'); $('matchEditModal').classList.remove('flex'); location.reload(); } else { const e = await r.json(); toast(e.detail||'Failed.','error'); }
     };
   }));
+  const syncWinner = () => {
+    const a = parseInt($('matchScoreA').value), b = parseInt($('matchScoreB').value);
+    if (!isNaN(a) && !isNaN(b) && a !== b) $('matchWinner').value = a > b ? 'a' : 'b';
+  };
+  ['matchScoreA', 'matchScoreB'].forEach((id) => {
+    const el = $(id);
+    if (el) el.addEventListener('input', syncWinner);
+  });
   const cancel = $('matchEditCancel');
   if (cancel) cancel.addEventListener('click', () => { $('matchEditModal').classList.add('hidden'); $('matchEditModal').classList.remove('flex'); });
   document.addEventListener('keydown', e => { if (e.key === 'Escape') { $('matchEditModal').classList.add('hidden'); $('matchEditModal').classList.remove('flex'); }});

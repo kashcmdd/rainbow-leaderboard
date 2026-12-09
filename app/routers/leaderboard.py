@@ -1,4 +1,5 @@
 import json
+import uuid
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -184,10 +185,8 @@ async def list_seasons_public(db: AsyncSession = Depends(get_db)):
 
 
 @router.get("/seasons/{season_id}")
-async def get_season_public(season_id: str, db: AsyncSession = Depends(get_db)):
-    import uuid
-    sid = uuid.UUID(season_id)
-    season = await db.get(Season, sid)
+async def get_season_public(season_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
+    season = await db.get(Season, season_id)
     if not season:
         raise HTTPException(status_code=404, detail="Season not found")
 

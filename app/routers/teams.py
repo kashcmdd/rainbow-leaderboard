@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from sqlalchemy import desc, or_, select
+from sqlalchemy import desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -156,6 +156,19 @@ async def update_team(
     if body.player_ids is not None:
         ids = [str(pid) for pid in body.player_ids]
         _validate_roster(team.format, ids)
+        current_ids = {str(m.player_id) for m in team.members}
+        if set(ids) != current_ids:
+            open_matches = (await db.execute(
+                select(func.count(Match.id)).where(
+                    Match.status.in_(("pending", "disputed")),
+                    or_(Match.team_a_id == team.id, Match.team_b_id == team.id),
+                )
+            )).scalar() or 0
+            if open_matches:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Confirm or resolve this team's pending match before changing the roster",
+                )
         players = (await db.execute(select(Player).where(Player.id.in_(body.player_ids)))).scalars().all()
         if len(players) != len(ids):
             raise HTTPException(status_code=404, detail="One or more players were not found")
@@ -280,10 +293,10 @@ async def get_team(team_id: uuid.UUID, request: Request, db: AsyncSession = Depe
         history_rows = (await db.execute(
             select(RatingHistory)
             .where(RatingHistory.rating_id == rating.id)
-            .order_by(RatingHistory.changed_at.asc())
+            .order_by(RatingHistory.changed_at.desc())
             .limit(60)
         )).scalars().all()
-        for h in reversed(history_rows):
+        for h in history_rows:  # newest first, like the leaderboard form
             if h.changed_at < cutoff:
                 continue
             delta = h.elo_after - h.elo_before
@@ -314,7 +327,7 @@ async def get_team(team_id: uuid.UUID, request: Request, db: AsyncSession = Depe
         "movement_7d": movement,
         "history": [
             {"elo": h.elo_after, "timestamp": h.changed_at.isoformat()}
-            for h in history_rows
+            for h in reversed(history_rows)
         ],
         "members": members,
         "recent_matches": recent,
