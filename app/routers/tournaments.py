@@ -428,6 +428,18 @@ async def report_tournament_match(tournament_id: uuid.UUID, body: dict, db: Asyn
 
     # A corrected result withdraws its old points first, like an admin edit.
     if match.status == "confirmed":
+        later_decided = (await db.execute(
+            select(Match.id).where(
+                Match.tournament_id == tournament_id,
+                Match.bracket_round > (match.bracket_round or 0),
+                Match.winner_team_id.isnot(None),
+            ).limit(1)
+        )).scalars().first()
+        if later_decided:
+            raise HTTPException(
+                status_code=409,
+                detail="A later round already has a result; correct that round first",
+            )
         await reverse_match_result(db, match)
 
     winner = "a" if score_a > score_b else "b"

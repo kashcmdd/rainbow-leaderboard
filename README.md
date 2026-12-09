@@ -100,7 +100,7 @@ For a local or tailnet test, set `DEV_LOGIN_DISCORD_ID` and open `/auth/dev`. Se
 ```bash
 python -m venv .venv
 .venv/bin/pip install -r requirements.txt
-.venv/bin/pytest -q            # 50 tests
+.venv/bin/pytest -q            # pytest suite (needs a local postgres)
 .venv/bin/ruff check .
 npm install
 npm run tw:build               # after template or input.css changes

@@ -468,3 +468,28 @@ class TestImport:
         assert body["created"] == 1, body
         assert body["skipped"] == 1, body
         assert body["errors"], body
+
+
+class TestTournamentCorrectionGuard:
+    async def test_cannot_change_a_semifinal_after_the_final(self, client, admin_headers, admin_allowlist):
+        tid = await _start_tournament(client, admin_headers, "Late Cup", [f"late{i}" for i in range(4)])
+        detail = (await client.get(f"/api/tournaments/{tid}")).json()
+        semis = [m for m in detail["matches"] if m["round"] == 1]
+        final = next(m for m in detail["matches"] if m["round"] == 2)
+
+        for semi in semis:
+            r = await client.post(f"/api/tournaments/{tid}/report-match",
+                                  json={"match_id": semi["id"], "score_a": 13, "score_b": 4},
+                                  headers=admin_headers)
+            assert r.status_code == 200, r.text
+
+        r = await client.post(f"/api/tournaments/{tid}/report-match",
+                              json={"match_id": final["id"], "score_a": 13, "score_b": 9},
+                              headers=admin_headers)
+        assert r.status_code == 200, r.text
+        assert r.status_code == 200
+        # The tournament is complete now; reopening an earlier round is refused.
+        blocked = await client.post(f"/api/tournaments/{tid}/report-match",
+                                    json={"match_id": semis[0]["id"], "score_a": 4, "score_b": 13},
+                                    headers=admin_headers)
+        assert blocked.status_code in (400, 409), blocked.text
