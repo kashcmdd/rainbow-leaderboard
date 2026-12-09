@@ -20,7 +20,8 @@ async def _log_audit(db, admin_user, action, target_id=None, target_name=None, d
         admin_id=admin_user["id"],
         admin_name=admin_user["username"],
         action=action,
-        target_id=target_id,
+        # The column is VARCHAR; callers may pass UUID objects.
+        target_id=str(target_id) if target_id is not None else None,
         target_name=target_name,
         details=details,
     )

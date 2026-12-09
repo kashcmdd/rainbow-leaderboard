@@ -14,6 +14,7 @@ from app import glicko2
 from app.config import settings
 from app.csrf import csrf_protect
 from app.database import get_db
+from app.deps import player_for_discord_id
 from app.models import Match, Player, Rating, RatingHistory, Team, TeamMember
 from app.ranks import recalculate_top_positions
 from app.ratelimit import rate_limit
@@ -23,7 +24,7 @@ router = APIRouter(prefix="/api/matches", tags=["matches"])
 logger = logging.getLogger(__name__)
 
 
-async def _resolve_players(db: AsyncSession, ids: list[str], names: list[str], discord_id: Optional[str] = None, create: bool = True) -> list[Player]:
+async def _resolve_players(db: AsyncSession, ids: list[str], names: list[str], create: bool = True) -> list[Player]:
     players = []
     for pid in ids:
         result = await db.execute(select(Player).where(Player.id == pid))
@@ -37,15 +38,18 @@ async def _resolve_players(db: AsyncSession, ids: list[str], names: list[str], d
         if not p:
             if not create:
                 raise HTTPException(status_code=404, detail=f"Player '{name}' not found")
-            p = Player(username=name, discord_id=discord_id)
+            # A name typed into the report form is just a roster entry. It must
+            # not inherit the reporter's Discord id: several players would then
+            # share one account and every discord_id lookup would be ambiguous.
+            p = Player(username=name)
             db.add(p)
             await db.flush()
         players.append(p)
     return players
 
 
-async def _get_or_create_team(db: AsyncSession, format: str, player_ids: list[str], player_names: list[str], discord_id: Optional[str] = None, name: Optional[str] = None) -> Team:
-    players = await _resolve_players(db, player_ids, player_names, discord_id)
+async def _get_or_create_team(db: AsyncSession, format: str, player_ids: list[str], player_names: list[str], name: Optional[str] = None) -> Team:
+    players = await _resolve_players(db, player_ids, player_names)
 
     team = Team(format=format, name=name)
     db.add(team)
@@ -350,8 +354,7 @@ async def report_match(
         raise HTTPException(status_code=401, detail="Not logged in")
 
     # Check if reporter is banned
-    reporter_result = await db.execute(select(Player).where(Player.discord_id == session_user["id"]))
-    reporter_player = reporter_result.scalar_one_or_none()
+    reporter_player = await player_for_discord_id(db, session_user["id"])
     if reporter_player and reporter_player.is_banned:
         raise HTTPException(status_code=403, detail="You are banned from reporting matches")
 
@@ -362,11 +365,9 @@ async def report_match(
     reporter_did = session_user["id"]
     team_a_players = await _resolve_players(
         db, [str(p) for p in body.team_a_player_ids], body.team_a_player_names,
-        discord_id=reporter_did,
     )
     team_b_players = await _resolve_players(
         db, [str(p) for p in body.team_b_player_ids], body.team_b_player_names,
-        discord_id=reporter_did,
     )
     _validate_scores(body.score_a, body.score_b)
     _validate_teams(body.format, team_a_players, team_b_players)
@@ -483,7 +484,7 @@ async def _viewer(db: AsyncSession, request: Request):
     session_user = request.session.get("user")
     if not session_user:
         return None, False
-    player = (await db.execute(select(Player).where(Player.discord_id == session_user["id"]))).scalar_one_or_none()
+    player = await player_for_discord_id(db, session_user["id"])
     is_admin = bool(player and player.is_admin) or bool(session_user.get("is_admin")) or session_user["id"] in settings.admin_discord_ids
     return player, is_admin
 
@@ -745,7 +746,7 @@ async def get_match(match_id: uuid.UUID, request: Request, db: AsyncSession = De
     session_user = request.session.get("user")
     player = None
     if session_user:
-        player = (await db.execute(select(Player).where(Player.discord_id == session_user["id"]))).scalar_one_or_none()
+        player = await player_for_discord_id(db, session_user["id"])
     is_admin = bool(player and player.is_admin) or bool(session_user and session_user.get("is_admin")) or bool(session_user and session_user["id"] in settings.admin_discord_ids)
     is_participant = bool(player) and str(player.id) in (_members(match.team_a) | _members(match.team_b))
     can_confirm = match.status in ("pending", "disputed") and (is_admin or (is_participant and match.reported_by != (session_user or {}).get("id")))

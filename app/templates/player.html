@@ -412,7 +412,7 @@ function renderSvgHelmet(fill, initial) {
     return '<svg viewBox="0 0 80 80" class="h-full w-full" aria-hidden="true">' +
         '<path d="M24 44 Q24 24 40 19 Q56 24 56 44 L56 54 L24 54 Z" fill="' + fill + '14" stroke="' + fill + '66" stroke-width="1.2"/>' +
         '<path d="M29 40 Q29 27 40 24 Q51 27 51 40 L51 48 L29 48 Z" fill="none" stroke="' + fill + '55" stroke-width="1"/>' +
-        '<text x="40" y="43" text-anchor="middle" fill="var(--ink)" font-size="17" font-weight="600" font-family="Barlow Condensed, sans-serif">' + initial + '</text>' +
+        '<text x="40" y="43" text-anchor="middle" fill="var(--ink)" font-size="17" font-weight="600" font-family="Barlow Condensed, sans-serif">' + esc(initial) + '</text>' +
         '</svg>';
 }
 

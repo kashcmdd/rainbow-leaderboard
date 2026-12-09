@@ -39,7 +39,7 @@ document.getElementById('playerForm').addEventListener('submit', async (e) => {
     if (res.ok) {
         const data = await res.json();
         result.className = 'alert alert-success mt-6';
-        result.innerHTML = `Player <strong>${data.username}</strong> created. ID: <code class="num text-[11px]">${data.id}</code>
+        result.innerHTML = `Player <strong>${window.esc(data.username)}</strong> created. ID: <code class="num text-[11px]">${data.id}</code>
         <br><a href="/player/${data.id}" class="font-semibold underline">View profile</a>`;
         e.target.reset();
     } else {

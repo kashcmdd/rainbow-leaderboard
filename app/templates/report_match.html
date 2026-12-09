@@ -114,7 +114,7 @@ function setupTeam(team) {
         const matches = allPlayers.filter(p => p.username.toLowerCase().includes(val) && !selected.includes(p.username)).slice(0, 6);
         if (!matches.length) { suggestions.classList.add('hidden'); return; }
         suggestions.innerHTML = matches.map(p =>
-            `<div class="cursor-pointer border-b px-3 py-2 text-[13px] text-ink2 last:border-b-0 hover:bg-panel2 hover:text-ink" style="border-color:var(--line)" data-name="${p.username}">${p.username}</div>`
+            `<div class="cursor-pointer border-b px-3 py-2 text-[13px] text-ink2 last:border-b-0 hover:bg-panel2 hover:text-ink" style="border-color:var(--line)" data-name="${window.esc(p.username)}">${window.esc(p.username)}</div>`
         ).join('');
         suggestions.classList.remove('hidden');
         suggestions.querySelectorAll('div').forEach(el => el.addEventListener('click', () => { selected.push(el.dataset.name); input.value = ''; suggestions.classList.add('hidden'); render(); }));

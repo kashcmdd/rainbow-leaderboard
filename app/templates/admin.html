@@ -439,17 +439,17 @@ function renderPlayerTable() {
     html += `<tr class="player-row ${banned?'banned-row':''}" style="border-bottom:1px solid var(--line);" data-id="${p.id}">
       <td class="py-2.5 px-2"><input type="checkbox" class="checkbox player-checkbox" value="${p.id}"></td>
       <td class="py-2.5 px-2 relative group">
-        ${p.avatar_url ? `<img src="${p.avatar_url}" class="avatar-sm open-profile" data-id="${p.id}">` : `<div class="avatar-sm open-profile flex items-center justify-center text-[10px] font-bold" style="background:var(--panel-2);color:var(--ink-3);" data-id="${p.id}">${p.username[0].toUpperCase()}</div>`}
+        ${p.avatar_url ? `<img src="${esc(p.avatar_url)}" class="avatar-sm open-profile" data-id="${p.id}">` : `<div class="avatar-sm open-profile flex items-center justify-center text-[10px] font-bold" style="background:var(--panel-2);color:var(--ink-3);" data-id="${p.id}">${esc(p.username.charAt(0).toUpperCase())}</div>`}
         <div class="absolute top-0 left-0 mt-8 ml-0 flex gap-1 opacity-0 group-hover:opacity-100 transition-opacity z-10">
           <button class="avatar-upload text-xs px-2 py-1.5 rounded" style="background:color-mix(in srgb, var(--signal) 20%, transparent);color:var(--signal);border:none;min-width:32px;" data-id="${p.id}">Photo</button>
           <button class="avatar-remove text-xs px-2 py-1.5 rounded" style="background:color-mix(in srgb, var(--loss) 25%, transparent);color:var(--loss);border:none;min-width:32px;" data-id="${p.id}">Clear</button>
         </div>
       </td>
-      <td class="py-2.5 px-2"><span class="open-profile text-sm font-medium cursor-pointer hover:underline" style="color:${banned?'var(--loss)':'var(--ink)'}" data-id="${p.id}">${p.username}${banned?' <span class="text-[10px] font-bold" style="color:var(--loss);">[BANNED]</span>':''}</span></td>
+      <td class="py-2.5 px-2"><span class="open-profile text-sm font-medium cursor-pointer hover:underline" style="color:${banned?'var(--loss)':'var(--ink)'}" data-id="${p.id}">${esc(p.username)}${banned?' <span class="text-[10px] font-bold" style="color:var(--loss);">[BANNED]</span>':''}</span></td>
       <td class="py-2.5 px-2">
         <div class="flex items-center gap-1">
           <span class="text-sm rank-elo" style="--rank-color:${rank[2]}">${r.elo}</span>
-          <button class="elo-adjust text-xs px-2 py-1.5 rounded transition-all" style="background:var(--signal-soft);color:var(--signal);border:none;" data-id="${p.id}" data-name="${p.username}" data-elo="${r.elo}">±</button>
+          <button class="elo-adjust text-xs px-2 py-1.5 rounded transition-all" style="background:var(--signal-soft);color:var(--signal);border:none;" data-id="${p.id}" data-name="${esc(p.username)}" data-elo="${r.elo}">±</button>
         </div>
       </td>
       <td class="py-2.5 px-2 text-right text-sm text-ink">${r.wins}</td>
@@ -476,9 +476,9 @@ function renderPlayerTable() {
     html += `<div class="border p-3 ${banned?'banned-row':''}" style="border-color:var(--line)" data-id="${p.id}">
       <div class="flex items-start gap-3">
         <input type="checkbox" class="checkbox player-checkbox mt-1 shrink-0" value="${p.id}">
-        ${p.avatar_url ? `<img src="${p.avatar_url}" class="avatar-sm open-profile" data-id="${p.id}">` : `<div class="avatar-sm open-profile flex items-center justify-center text-[10px] font-bold" style="background:var(--panel-2);color:var(--ink-3);" data-id="${p.id}">${p.username[0].toUpperCase()}</div>`}
+        ${p.avatar_url ? `<img src="${esc(p.avatar_url)}" class="avatar-sm open-profile" data-id="${p.id}">` : `<div class="avatar-sm open-profile flex items-center justify-center text-[10px] font-bold" style="background:var(--panel-2);color:var(--ink-3);" data-id="${p.id}">${esc(p.username.charAt(0).toUpperCase())}</div>`}
         <div class="min-w-0 flex-1">
-          <div class="open-profile truncate text-[14px] font-semibold" style="color:${banned?'var(--loss)':'var(--ink)'}" data-id="${p.id}">${p.username}${banned?' [BANNED]':''}</div>
+          <div class="open-profile truncate text-[14px] font-semibold" style="color:${banned?'var(--loss)':'var(--ink)'}" data-id="${p.id}">${esc(p.username)}${banned?' [BANNED]':''}</div>
           <div class="mt-1 flex flex-wrap items-center gap-2">
             <img src="/static/rank-icons/${rankIcon}.svg" alt="" class="h-4 w-4">
             <span class="rank-chip" style="--rank-color:${rank[2]}">${rank[0]}</span>
@@ -488,7 +488,7 @@ function renderPlayerTable() {
         </div>
       </div>
       <div class="mt-3 flex flex-wrap gap-1.5">
-        <button class="elo-adjust btn btn-sm" data-id="${p.id}" data-name="${p.username}" data-elo="${r.elo}">± ELO</button>
+        <button class="elo-adjust btn btn-sm" data-id="${p.id}" data-name="${esc(p.username)}" data-elo="${r.elo}">± ELO</button>
         <button class="ban-btn btn btn-sm" data-id="${p.id}">${banned?'Unban':'Ban'}</button>
         ${isOwner ? '<span class="badge badge-warn">Owner</span>' : `<button class="admin-toggle btn btn-sm" data-id="${p.id}">${p.is_admin?'Admin':'User'}</button>`}
         <button class="delete-btn btn btn-sm btn-danger" data-id="${p.id}">Delete</button>
@@ -538,9 +538,9 @@ function renderMatches(matches) {
   for (const m of matches) {
     html += `<tr style="border-bottom:1px solid var(--line);">
       <td class="py-2.5 px-3 text-[10px] font-bold text-ink3">${m.format}</td>
-      <td class="py-2.5 px-3 text-sm text-ink">${m.team_a_name}</td>
+      <td class="py-2.5 px-3 text-sm text-ink">${esc(m.team_a_name)}</td>
       <td class="py-2.5 px-3 text-sm font-bold" style="color:${m.winner_name===m.team_a_name?'var(--win)':'var(--loss)'}">${m.score_a} : ${m.score_b}</td>
-      <td class="py-2.5 px-3 text-sm text-ink">${m.team_b_name}</td>
+      <td class="py-2.5 px-3 text-sm text-ink">${esc(m.team_b_name)}</td>
       <td class="py-2.5 px-3 text-[10px] font-semibold" style="color:${m.winner_name==='Draw'?'var(--ink-3)':'var(--win)'}">${m.winner_name||'—'}</td>
       <td class="py-2.5 px-3 text-xs text-ink3 hidden md:table-cell">${new Date(m.played_at).toLocaleDateString()}</td>
       <td class="py-2.5 px-3 text-right"><div class="flex gap-1 justify-end"><button class="match-edit text-xs font-bold px-3 py-2 rounded-lg transition-all" style="background:var(--signal-soft);color:var(--signal);border:none;" data-id="${m.id}" data-score-a="${m.score_a}" data-score-b="${m.score_b}" data-winner="${m.winner_name===m.team_a_name?'a':'b'}" data-teama="${window.esc(m.team_a_name)}" data-teamb="${window.esc(m.team_b_name)}">Edit</button><button class="match-delete text-xs font-bold px-3 py-2 rounded-lg transition-all" style="background:var(--loss);color:#fff;border:none;" data-id="${m.id}">Remove</button></div></td>

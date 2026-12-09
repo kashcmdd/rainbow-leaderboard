@@ -11,6 +11,18 @@ def get_user(request: Request) -> dict | None:
     return request.session.get("user")
 
 
+async def player_for_discord_id(db, discord_id: str) -> Player | None:
+    """Look up the player row for a Discord id.
+
+    ``players.discord_id`` has no unique constraint and older rows may share an
+    id, so take the oldest match rather than raising MultipleResultsFound.
+    """
+    result = await db.execute(
+        select(Player).where(Player.discord_id == discord_id).order_by(Player.created_at.asc())
+    )
+    return result.scalars().first()
+
+
 def require_user(request: Request) -> dict:
     user = get_user(request)
     if not user:
@@ -24,8 +36,7 @@ async def require_admin(request: Request, db: AsyncSession = Depends(get_db)) ->
 
     is_admin = discord_id in settings.admin_discord_ids
     if not is_admin:
-        result = await db.execute(select(Player).where(Player.discord_id == discord_id))
-        player = result.scalar_one_or_none()
+        player = await player_for_discord_id(db, discord_id)
         is_admin = player is not None and player.is_admin
 
     if not is_admin:

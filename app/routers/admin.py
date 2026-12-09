@@ -14,7 +14,7 @@ from sqlalchemy.orm import selectinload
 from app.config import settings
 from app.csrf import csrf_protect
 from app.database import get_db
-from app.deps import require_admin
+from app.deps import player_for_discord_id, require_admin
 from app.models import AuditLog, Match, Player, Rating, RatingHistory, Season, SeasonSnapshot, Team, TeamMember
 from app.ranks import RANKS
 from app.schemas_admin import MatchUpdate, NotesUpdate
@@ -31,7 +31,8 @@ async def _log_audit(db: AsyncSession, admin_user: dict, action: str, target_id:
         admin_id=admin_user["id"],
         admin_name=admin_user["username"],
         action=action,
-        target_id=target_id,
+        # The column is VARCHAR; path params arrive as UUID objects.
+        target_id=str(target_id) if target_id is not None else None,
         target_name=target_name,
         details=details,
     )
@@ -47,8 +48,7 @@ async def check_admin(request: Request, db: AsyncSession = Depends(get_db)):
     discord_id = user["id"]
     is_admin = discord_id in settings.admin_discord_ids
     if not is_admin:
-        result = await db.execute(select(Player).where(Player.discord_id == discord_id))
-        player = result.scalar_one_or_none()
+        player = await player_for_discord_id(db, discord_id)
         is_admin = player is not None and player.is_admin
     if user.get("is_admin") != is_admin:
         user["is_admin"] = is_admin
@@ -212,10 +212,10 @@ async def delete_match(match_id: uuid.UUID, db: AsyncSession = Depends(get_db), 
 async def bulk_reset_stats(body: dict, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect)):
     player_ids = [uuid.UUID(pid) for pid in body.get("player_ids", [])]
     for pid in player_ids:
-        team_ids_subq = select(TeamMember.team_id).where(TeamMember.player_id == pid).subquery()
+        team_ids = select(TeamMember.team_id).where(TeamMember.player_id == pid)
         match_ids_result = await db.execute(
             select(Match.id).where(
-                or_(Match.team_a_id.in_(team_ids_subq), Match.team_b_id.in_(team_ids_subq))
+                or_(Match.team_a_id.in_(team_ids), Match.team_b_id.in_(team_ids))
             )
         )
         match_ids = [row[0] for row in match_ids_result.all()]
@@ -289,10 +289,10 @@ async def reset_player_stats(player_id: uuid.UUID, db: AsyncSession = Depends(ge
     if not ratings:
         raise HTTPException(status_code=404, detail="No ratings found for this player")
 
-    team_ids_subq = select(TeamMember.team_id).where(TeamMember.player_id == player_id).subquery()
+    team_ids = select(TeamMember.team_id).where(TeamMember.player_id == player_id)
     match_ids_result = await db.execute(
         select(Match.id).where(
-            or_(Match.team_a_id.in_(team_ids_subq), Match.team_b_id.in_(team_ids_subq))
+            or_(Match.team_a_id.in_(team_ids), Match.team_b_id.in_(team_ids))
         )
     )
     match_ids = [row[0] for row in match_ids_result.all()]

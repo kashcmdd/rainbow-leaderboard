@@ -103,7 +103,9 @@ async def get_leaderboard(
     )
 
     if rank:
-        # Build tier ranges from rank thresholds
+        # Build tier ranges from rank thresholds. A tier ends where the next
+        # tier starts: Bronze is 0-499, Silver 500-999, and so on, so the top
+        # sub-rank of every tier (Bronze V at 400) is still inside its band.
         tiers = {}
         tier_order = []
         for name, threshold, _ in RANKS:
@@ -111,18 +113,13 @@ async def get_leaderboard(
             if tier not in tiers:
                 tiers[tier] = {"min": threshold, "max": None}
                 tier_order.append(tier)
-            else:
-                tiers[tier]["max"] = threshold
-        # Set upper bounds exclusive — last tier has no upper bound
-        for tier in tier_order:
-            if tiers[tier]["max"] is not None:
-                tiers[tier]["max"] = tiers[tier]["max"] - 1
-            else:
-                # Highest rank — no cap
-                tiers[tier]["max"] = None
-        if rank in tiers:
-            min_elo = tiers[rank]["min"]
-            max_elo = tiers[rank]["max"]
+        for i, tier in enumerate(tier_order):
+            next_min = tiers[tier_order[i + 1]]["min"] if i + 1 < len(tier_order) else None
+            tiers[tier]["max"] = next_min - 1 if next_min is not None else None
+        wanted = next((t for t in tier_order if t.lower() == rank.strip().lower()), None)
+        if wanted:
+            min_elo = tiers[wanted]["min"]
+            max_elo = tiers[wanted]["max"]
             q = q.where(Rating.elo >= min_elo)
             if max_elo is not None:
                 q = q.where(Rating.elo <= max_elo)

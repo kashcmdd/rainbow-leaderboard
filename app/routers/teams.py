@@ -9,7 +9,7 @@ from sqlalchemy.orm import selectinload
 from app.config import settings
 from app.csrf import csrf_protect
 from app.database import get_db
-from app.deps import require_user
+from app.deps import player_for_discord_id, require_user
 from app.models import Match, Player, Rating, RatingHistory, Team, TeamMember
 from app.ranks import get_rank
 from app.schemas import TeamCreate, TeamUpdate
@@ -21,7 +21,7 @@ async def _viewer(db: AsyncSession, request: Request):
     user = request.session.get("user")
     if not user:
         return None, None, False
-    player = (await db.execute(select(Player).where(Player.discord_id == user["id"]))).scalar_one_or_none()
+    player = await player_for_discord_id(db, user["id"])
     is_admin = bool(player and player.is_admin) or bool(user.get("is_admin")) or user["id"] in settings.admin_discord_ids
     return user, player, is_admin
 

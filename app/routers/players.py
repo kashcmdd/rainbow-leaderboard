@@ -1,5 +1,6 @@
 import uuid
 from pathlib import Path
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from sqlalchemy import desc, func, or_, select
@@ -360,12 +361,21 @@ async def set_avatar(
         url = body.get("url")
         if not url:
             raise HTTPException(status_code=400, detail="Provide a 'url' field in JSON body or upload a 'file'")
-        if not url.startswith(("http://", "https://")):
+        if not isinstance(url, str):
+            raise HTTPException(status_code=400, detail="Invalid URL")
+        url = url.strip()
+        if len(url) > 512:
+            raise HTTPException(status_code=400, detail="URL is too long")
+        # Anything that can break out of the src="" attribute in the templates
+        # is rejected here as well as escaped at render time.
+        if any(ch in url for ch in '<>"\'`\\ \t\r\n'):
+            raise HTTPException(status_code=400, detail="URL contains invalid characters")
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
             raise HTTPException(status_code=400, detail="Invalid URL protocol")
-        parsed = __import__("urllib.parse").urlparse(url)
-        hostname = parsed.hostname or ""
-        blocked = {"localhost", "127.0.0.1", "0.0.0.0", "::1", "::ffff:0:0", "0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0", "db", "metadata.google.internal", "metadata.internal"}
-        if hostname in blocked or hostname.startswith("169.254.") or hostname.startswith("10.") or hostname.startswith("172.") or hostname.startswith("192.168."):
+        hostname = (parsed.hostname or "").lower()
+        blocked = {"localhost", "127.0.0.1", "0.0.0.0", "::1", "::ffff:0:0", "db", "metadata.google.internal", "metadata.internal"}
+        if hostname in blocked or hostname.startswith(("169.254.", "10.", "172.", "192.168.", "127.", "0.")):
             raise HTTPException(status_code=400, detail="URL cannot point to internal services")
         player.avatar_url = url
 

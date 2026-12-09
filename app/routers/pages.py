@@ -3,13 +3,12 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.csrf import csrf_input
 from app.database import get_db
-from app.models import Player
+from app.deps import player_for_discord_id
 
 router = APIRouter(tags=["pages"])
 templates = Jinja2Templates(directory=Path(__file__).parent.parent / "templates")
@@ -27,8 +26,7 @@ async def _is_admin(request: Request, db: AsyncSession) -> bool:
         return False
     is_admin = user["id"] in settings.admin_discord_ids
     if not is_admin:
-        result = await db.execute(select(Player).where(Player.discord_id == user["id"]))
-        player = result.scalar_one_or_none()
+        player = await player_for_discord_id(db, user["id"])
         is_admin = player is not None and player.is_admin
     if user.get("is_admin") != is_admin:
         user["is_admin"] = is_admin
@@ -85,10 +83,7 @@ async def profile_page(request: Request, db: AsyncSession = Depends(get_db)):
     if not session_user:
         return RedirectResponse(url="/auth/login", status_code=302)
     did = session_user["id"]
-    result = await db.execute(
-        select(Player).where(Player.discord_id == did)
-    )
-    player = result.scalar_one_or_none()
+    player = await player_for_discord_id(db, did)
     if not player:
         return RedirectResponse(url="/", status_code=302)
     return RedirectResponse(url=f"/player/{player.id}", status_code=302)
@@ -127,8 +122,7 @@ async def report_page(request: Request, db: AsyncSession = Depends(get_db)):
     if not user:
         return RedirectResponse(url="/auth/login", status_code=302)
     did = user["id"]
-    result = await db.execute(select(Player).where(Player.discord_id == did))
-    player = result.scalar_one_or_none()
+    player = await player_for_discord_id(db, did)
     if player and player.is_banned:
         return RedirectResponse(url="/", status_code=302)
     return templates.TemplateResponse(request, "report_match.html")

@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.csrf import csrf_input
 from app.database import get_db
+from app.deps import player_for_discord_id
 from app.models import Player, Rating
 from app.ratelimit import rate_limit
 
@@ -69,9 +70,7 @@ async def dev_login(
         raise HTTPException(status_code=404, detail="Not found")
 
     discord_id = settings.dev_login_discord_id
-    player = (await db.execute(
-        select(Player).where(Player.discord_id == discord_id)
-    )).scalar_one_or_none()
+    player = await player_for_discord_id(db, discord_id)
 
     if not player:
         base = (settings.dev_login_username or f"dev-{discord_id[-4:]}").strip()[:64]
@@ -146,8 +145,7 @@ async def callback(request: Request, code: str, state: str = None, db: AsyncSess
     avatar_hash = discord_user.get("avatar", "")
     avatar_url = _discord_avatar_url(discord_id, avatar_hash) if avatar_hash else None
 
-    result = await db.execute(select(Player).where(Player.discord_id == discord_id))
-    player = result.scalar_one_or_none()
+    player = await player_for_discord_id(db, discord_id)
 
     if player and player.is_banned:
         return RedirectResponse(url="/auth/login?error=banned", status_code=302)
@@ -179,9 +177,7 @@ async def callback(request: Request, code: str, state: str = None, db: AsyncSess
         except IntegrityError:
             # Another login won the race between the uniqueness check and insert.
             await db.rollback()
-            player = (await db.execute(
-                select(Player).where(Player.discord_id == discord_id)
-            )).scalar_one_or_none()
+            player = await player_for_discord_id(db, discord_id)
             if player is None:
                 suffix = "-" + uuid.uuid4().hex[:4]
                 player = Player(username=base[: 64 - len(suffix)] + suffix,
