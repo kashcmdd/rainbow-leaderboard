@@ -39,6 +39,7 @@ async def get_activity(limit: int = Query(20, ge=1, le=50), db: AsyncSession = D
             selectinload(Match.team_a).selectinload(Team.members).selectinload(TeamMember.player),
             selectinload(Match.team_b).selectinload(Team.members).selectinload(TeamMember.player),
         )
+        .where(Match.status == "confirmed")
         .order_by(desc(Match.played_at))
         .limit(limit)
     )

@@ -185,7 +185,9 @@ async def _find_duplicate(
             continue
         a_ids = {str(x.player_id) for x in m.team_a.members}
         b_ids = {str(x.player_id) for x in m.team_b.members}
-        if a_ids == team_a_ids and b_ids == team_b_ids:
+        same_sides = a_ids == team_a_ids and b_ids == team_b_ids
+        flipped = a_ids == team_b_ids and b_ids == team_a_ids
+        if same_sides or flipped:
             return m
     return None
 
@@ -493,6 +495,78 @@ def _members(team: Team) -> set[str]:
     return {str(m.player_id) for m in team.members}
 
 
+def _side_of(match: Match, player_id: str) -> Optional[str]:
+    if player_id in _members(match.team_a):
+        return "a"
+    if player_id in _members(match.team_b):
+        return "b"
+    return None
+
+
+async def _recompute_streak(db: AsyncSession, rating_id) -> None:
+    """Derive a rating's streak from the history rows that remain."""
+    rating = await db.get(Rating, rating_id)
+    if rating is None:
+        return
+    rows = (await db.execute(
+        select(RatingHistory)
+        .where(RatingHistory.rating_id == rating_id)
+        .order_by(RatingHistory.changed_at.desc())
+    )).scalars().all()
+    sign = 0
+    count = 0
+    for row in rows:
+        delta = (row.elo_after or 0) - (row.elo_before or 0)
+        if delta == 0:
+            continue
+        direction = 1 if delta > 0 else -1
+        if sign == 0:
+            sign, count = direction, 1
+        elif direction == sign:
+            count += 1
+        else:
+            break
+    rating.streak = sign * count
+
+
+async def reverse_match_result(db: AsyncSession, match: Match) -> bool:
+    """Undo a confirmed match by subtracting the deltas it wrote.
+
+    Every applied match has one RatingHistory row per rating, so the exact
+    swing is recoverable. Ratings that moved after this match are adjusted by
+    the same delta, which keeps totals consistent even though Glicko-2 itself
+    is not invertible.
+    """
+    if match.status != "confirmed":
+        return False
+    rows = (await db.execute(
+        select(RatingHistory).where(RatingHistory.match_id == match.id)
+    )).scalars().all()
+    if not rows:
+        return False
+    now = datetime.now(timezone.utc)
+    touched = []
+    for row in rows:
+        rating = await db.get(Rating, row.rating_id)
+        if rating is None:
+            continue
+        delta = (row.elo_after or 0) - (row.elo_before or 0)
+        rating.elo = max((rating.elo or 0) - delta, settings.rating_floor)
+        rating.matches_played = max((rating.matches_played or 0) - 1, 0)
+        if delta > 0:
+            rating.wins = max((rating.wins or 0) - 1, 0)
+        elif delta < 0:
+            rating.losses = max((rating.losses or 0) - 1, 0)
+        rating.last_updated = now
+        touched.append(rating.id)
+        await db.delete(row)
+    for rating_id in touched:
+        await _recompute_streak(db, rating_id)
+    match.elo_delta_a = None
+    match.elo_delta_b = None
+    return True
+
+
 @router.post("/{match_id}/confirm")
 async def confirm_match(
     match_id: uuid.UUID,
@@ -525,8 +599,18 @@ async def confirm_match(
         raise HTTPException(status_code=403, detail="Only the players or an admin can confirm")
     if match.status == "disputed" and not is_admin:
         raise HTTPException(status_code=403, detail="A disputed match needs an admin")
-    if not is_admin and match.reported_by == session_user["id"]:
-        raise HTTPException(status_code=400, detail="Wait for your opponent to confirm")
+    if not is_admin:
+        if match.reported_by == session_user["id"]:
+            raise HTTPException(status_code=400, detail="Wait for your opponent to confirm")
+        # A teammate of the reporter has not seen the other side of the match;
+        # only the opposing roster can confirm a result.
+        reporter_player = (
+            await player_for_discord_id(db, match.reported_by) if match.reported_by else None
+        )
+        if reporter_player is not None:
+            reporter_side = _side_of(match, str(reporter_player.id))
+            if reporter_side is not None and _side_of(match, str(player.id)) == reporter_side:
+                raise HTTPException(status_code=403, detail="Only the opposing team can confirm this result")
 
     team_a_players = [m.player for m in match.team_a.members if m.player]
     team_b_players = [m.player for m in match.team_b.members if m.player]
@@ -588,6 +672,10 @@ async def dispute_match(
         raise HTTPException(status_code=403, detail="An admin must reopen a confirmed match")
 
     reason = (body or {}).get("reason") if isinstance(body, dict) else None
+    if match.status == "confirmed":
+        # Reopening a scored match must take its result back off the ladder,
+        # otherwise re-confirming applies the same match a second time.
+        await reverse_match_result(db, match)
     match.status = "disputed"
     match.dispute_reason = (reason or "").strip()[:500] or None
     await db.commit()
@@ -752,6 +840,14 @@ async def get_match(match_id: uuid.UUID, request: Request, db: AsyncSession = De
     can_confirm = match.status in ("pending", "disputed") and (is_admin or (is_participant and match.reported_by != (session_user or {}).get("id")))
     if match.status == "disputed" and not is_admin:
         can_confirm = False
+    if can_confirm and not is_admin and player:
+        reporter_player = (
+            await player_for_discord_id(db, match.reported_by) if match.reported_by else None
+        )
+        if reporter_player is not None:
+            reporter_side = _side_of(match, str(reporter_player.id))
+            if reporter_side is not None and _side_of(match, str(player.id)) == reporter_side:
+                can_confirm = False
     can_dispute = match.status in ("pending", "confirmed") and (is_admin or is_participant)
 
     try:

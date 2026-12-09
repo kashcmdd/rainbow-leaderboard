@@ -16,7 +16,8 @@ from app.csrf import csrf_protect
 from app.database import get_db
 from app.deps import player_for_discord_id, require_admin
 from app.models import AuditLog, Match, Player, Rating, RatingHistory, Season, SeasonSnapshot, Team, TeamMember
-from app.ranks import RANKS
+from app.ranks import RANKS, recalculate_top_positions
+from app.routers.matches import _apply_result, _validate_scores, reverse_match_result
 from app.schemas_admin import MatchUpdate, NotesUpdate
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
@@ -38,6 +39,26 @@ async def _log_audit(db: AsyncSession, admin_user: dict, action: str, target_id:
     )
     db.add(entry)
     await db.flush()
+
+
+def _reset_rating(rating: Rating) -> None:
+    rating.elo = settings.starting_elo
+    rating.wins = 0
+    rating.losses = 0
+    rating.matches_played = 0
+    rating.streak = 0
+    rating.top_position = None
+    rating.rd = settings.starting_rd
+    rating.volatility = settings.starting_volatility
+    rating.rd_updated_at = datetime.now(timezone.utc)
+
+
+async def _discard_matches(db: AsyncSession, matches) -> None:
+    """Remove matches and withdraw the points each one awarded."""
+    for match in matches:
+        await reverse_match_result(db, match)
+        await db.execute(sa_delete(RatingHistory).where(RatingHistory.match_id == match.id))
+        await db.delete(match)
 
 
 @router.get("/check")
@@ -196,15 +217,31 @@ async def get_recent_matches(limit: int = 50, db: AsyncSession = Depends(get_db)
 
 
 @router.delete("/matches/{match_id}")
-async def delete_match(match_id: uuid.UUID, db: AsyncSession = Depends(get_db), _: dict = Depends(require_admin), __: None = Depends(csrf_protect)):
-    match_uuid = match_id
-    await db.execute(sa_delete(RatingHistory).where(RatingHistory.match_id == match_uuid))
-    result = await db.execute(select(Match).where(Match.id == match_uuid))
-    match = result.scalar_one_or_none()
+async def delete_match(match_id: uuid.UUID, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), __: None = Depends(csrf_protect)):
+    match = (await db.execute(
+        select(Match)
+        .options(
+            selectinload(Match.team_a).selectinload(Team.members),
+            selectinload(Match.team_b).selectinload(Team.members),
+        )
+        .where(Match.id == match_id)
+    )).scalar_one_or_none()
     if not match:
         raise HTTPException(status_code=404, detail="Match not found")
+
+    was_confirmed = match.status == "confirmed"
+    details = f"{match.format} {match.score_a}-{match.score_b} removed"
+    if was_confirmed:
+        # Deleting the record must also withdraw the points it awarded.
+        await reverse_match_result(db, match)
+    await db.execute(sa_delete(RatingHistory).where(RatingHistory.match_id == match_id))
+    await _log_audit(db, admin_user, "delete_match", target_id=match_id, details=details)
     await db.delete(match)
     await db.commit()
+
+    if was_confirmed and match.format == "1v1":
+        await recalculate_top_positions(db)
+        await db.commit()
     return {"status": "deleted"}
 
 
@@ -213,25 +250,15 @@ async def bulk_reset_stats(body: dict, db: AsyncSession = Depends(get_db), admin
     player_ids = [uuid.UUID(pid) for pid in body.get("player_ids", [])]
     for pid in player_ids:
         team_ids = select(TeamMember.team_id).where(TeamMember.player_id == pid)
-        match_ids_result = await db.execute(
-            select(Match.id).where(
-                or_(Match.team_a_id.in_(team_ids), Match.team_b_id.in_(team_ids))
-            )
-        )
-        match_ids = [row[0] for row in match_ids_result.all()]
-        if match_ids:
-            await db.execute(sa_delete(RatingHistory).where(RatingHistory.match_id.in_(match_ids)))
-            for mid in match_ids:
-                await db.execute(sa_delete(Match).where(Match.id == mid))
+        matches = (await db.execute(
+            select(Match)
+            .options(selectinload(Match.team_a), selectinload(Match.team_b))
+            .where(or_(Match.team_a_id.in_(team_ids), Match.team_b_id.in_(team_ids)))
+        )).scalars().all()
+        await _discard_matches(db, matches)
         ratings = await db.execute(select(Rating).where(Rating.player_id == pid))
         for r in ratings.scalars().all():
-            r.elo = settings.starting_elo
-            r.wins = 0
-            r.losses = 0
-            r.matches_played = 0
-            r.rd = settings.starting_rd
-            r.volatility = settings.starting_volatility
-            r.rd_updated_at = datetime.now(timezone.utc)
+            _reset_rating(r)
     await db.commit()
     return {"status": "ok", "reset_count": len(player_ids)}
 
@@ -276,7 +303,17 @@ async def clear_leaderboard(db: AsyncSession = Depends(get_db), admin_user: dict
 async def reset_leaderboard(db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect)):
     await db.execute(sa_delete(RatingHistory))
     await db.execute(sa_delete(Match))
-    await db.execute(sa_update(Rating).values(elo=0, wins=0, losses=0, matches_played=0))
+    await db.execute(sa_update(Rating).values(
+        elo=settings.starting_elo,
+        wins=0,
+        losses=0,
+        matches_played=0,
+        streak=0,
+        top_position=None,
+        rd=settings.starting_rd,
+        volatility=settings.starting_volatility,
+        rd_updated_at=datetime.now(timezone.utc),
+    ))
     await _log_audit(db, admin_user, "reset_leaderboard")
     await db.commit()
     return {"status": "reset"}
@@ -290,25 +327,15 @@ async def reset_player_stats(player_id: uuid.UUID, db: AsyncSession = Depends(ge
         raise HTTPException(status_code=404, detail="No ratings found for this player")
 
     team_ids = select(TeamMember.team_id).where(TeamMember.player_id == player_id)
-    match_ids_result = await db.execute(
-        select(Match.id).where(
-            or_(Match.team_a_id.in_(team_ids), Match.team_b_id.in_(team_ids))
-        )
-    )
-    match_ids = [row[0] for row in match_ids_result.all()]
-    if match_ids:
-        await db.execute(sa_delete(RatingHistory).where(RatingHistory.match_id.in_(match_ids)))
-        for mid in match_ids:
-            await db.execute(sa_delete(Match).where(Match.id == mid))
+    matches = (await db.execute(
+        select(Match)
+        .options(selectinload(Match.team_a), selectinload(Match.team_b))
+        .where(or_(Match.team_a_id.in_(team_ids), Match.team_b_id.in_(team_ids)))
+    )).scalars().all()
+    await _discard_matches(db, matches)
 
     for r in ratings:
-        r.elo = settings.starting_elo
-        r.wins = 0
-        r.losses = 0
-        r.matches_played = 0
-        r.rd = settings.starting_rd
-        r.volatility = settings.starting_volatility
-        r.rd_updated_at = datetime.now(timezone.utc)
+        _reset_rating(r)
     await _log_audit(db, admin_user, "reset_player_stats", target_id=player_id)
     await db.commit()
     return {"status": "reset"}
@@ -318,7 +345,17 @@ async def reset_player_stats(player_id: uuid.UUID, db: AsyncSession = Depends(ge
 async def clear_all_player_stats(db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect)):
     await db.execute(sa_delete(RatingHistory))
     await db.execute(sa_delete(Match))
-    await db.execute(sa_update(Rating).values(elo=0, wins=0, losses=0, matches_played=0))
+    await db.execute(sa_update(Rating).values(
+        elo=settings.starting_elo,
+        wins=0,
+        losses=0,
+        matches_played=0,
+        streak=0,
+        top_position=None,
+        rd=settings.starting_rd,
+        volatility=settings.starting_volatility,
+        rd_updated_at=datetime.now(timezone.utc),
+    ))
     await _log_audit(db, admin_user, "clear_all_player_stats")
     await db.commit()
     return {"status": "cleared"}
@@ -580,13 +617,55 @@ async def admin_import_players(file: UploadFile = File(...), db: AsyncSession = 
 
 
 @router.patch("/matches/{match_id}")
-async def admin_update_match(match_id: uuid.UUID, body: MatchUpdate, db: AsyncSession = Depends(get_db), _: dict = Depends(require_admin), __: None = Depends(csrf_protect)):
-    mid = match_id
-    match = await db.get(Match, mid)
+async def admin_update_match(match_id: uuid.UUID, body: MatchUpdate, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), __: None = Depends(csrf_protect)):
+    match = (await db.execute(
+        select(Match)
+        .options(
+            selectinload(Match.team_a).selectinload(Team.members).selectinload(TeamMember.player),
+            selectinload(Match.team_b).selectinload(Team.members).selectinload(TeamMember.player),
+        )
+        .where(Match.id == match_id)
+    )).scalar_one_or_none()
     if not match:
         raise HTTPException(status_code=404, detail="Match not found")
+
+    if body.score_a == body.score_b:
+        raise HTTPException(status_code=400, detail="A match needs a winner")
+    _validate_scores(body.score_a, body.score_b)
+    implied_winner = "a" if body.score_a > body.score_b else "b"
+    if body.winner != implied_winner:
+        raise HTTPException(status_code=400, detail="Winner does not match the score")
+
+    was_confirmed = match.status == "confirmed"
+    if was_confirmed:
+        # Withdraw the old result before scoring the corrected one, so the
+        # ladder reflects the new score instead of accumulating both.
+        await reverse_match_result(db, match)
+
     match.score_a = body.score_a
     match.score_b = body.score_b
     match.winner_team_id = match.team_a_id if body.winner == "a" else match.team_b_id
+
+    if was_confirmed:
+        team_a_players = [m.player for m in match.team_a.members if m.player]
+        team_b_players = [m.player for m in match.team_b.members if m.player]
+        if not team_a_players or not team_b_players:
+            raise HTTPException(status_code=400, detail="This match has no recorded rosters")
+        await _apply_result(db, match, team_a_players, team_b_players, body.winner)
+
+    await _log_audit(
+        db, admin_user, "edit_match", target_id=match_id,
+        details=f"{match.format} corrected to {body.score_a}-{body.score_b}",
+    )
     await db.commit()
-    return {"status": "ok", "match_id": str(match.id)}
+
+    if was_confirmed and match.format == "1v1":
+        await recalculate_top_positions(db)
+        await db.commit()
+
+    return {
+        "status": "ok",
+        "match_id": str(match.id),
+        "elo_delta_a": match.elo_delta_a,
+        "elo_delta_b": match.elo_delta_b,
+    }

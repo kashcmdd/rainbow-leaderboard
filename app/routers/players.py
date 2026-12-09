@@ -117,6 +117,7 @@ async def compare_players(
             selectinload(Match.team_a).selectinload(Team.members).selectinload(TeamMember.player),
             selectinload(Match.team_b).selectinload(Team.members).selectinload(TeamMember.player),
         ).where(
+            Match.status == "confirmed",
             ((Match.team_a_id.in_(p1_team_ids)) & (Match.team_b_id.in_(p2_team_ids))) |
             ((Match.team_a_id.in_(p2_team_ids)) & (Match.team_b_id.in_(p1_team_ids)))
         ).order_by(Match.played_at.desc())
