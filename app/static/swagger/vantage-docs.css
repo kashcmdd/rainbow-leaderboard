@@ -1,0 +1,551 @@
+/* Vantage docs theme — mirrors the site tokens in DESIGN.md.
+   Loaded after swagger-ui.css / ReDoc's own styles. */
+
+:root {
+  --bg: #0b0d0e;
+  --panel: #101315;
+  --panel-2: #151a1d;
+  --panel-3: #1a2024;
+  --line: rgba(255, 255, 255, 0.075);
+  --line-strong: rgba(255, 255, 255, 0.16);
+  --ink: #e9edee;
+  --ink-2: #a3adb1;
+  --ink-3: #7b868b;
+  --signal: #e8197d;
+  --signal-ink: #f45aa3;
+  --win: #59d38c;
+  --loss: #e86767;
+  --warn: #e3b341;
+  --display: "Barlow Condensed", system-ui, sans-serif;
+  --body: "IBM Plex Sans", system-ui, -apple-system, sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  color-scheme: dark;
+}
+
+html,
+body {
+  background: var(--bg) !important;
+  color: var(--ink);
+  font-family: var(--body);
+}
+
+body {
+  background-image:
+    linear-gradient(to right, rgba(255, 255, 255, 0.02) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.02) 1px, transparent 1px);
+  background-size: 48px 48px;
+}
+
+/* ── Swagger UI ─────────────────────────────────────────────── */
+
+.swagger-ui {
+  font-family: var(--body);
+  color: var(--ink);
+  background: transparent;
+}
+
+.swagger-ui .topbar,
+.swagger-ui .information-container .link {
+  display: none;
+}
+
+.swagger-ui .wrapper {
+  max-width: 1180px;
+}
+
+.swagger-ui .info {
+  margin: 36px 0 28px;
+}
+
+.swagger-ui .info .title {
+  font-family: var(--display);
+  font-size: 40px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  text-transform: uppercase;
+  color: var(--ink);
+}
+
+.swagger-ui .info .title small {
+  background: var(--panel-2);
+  border: 1px solid var(--line-strong);
+  border-radius: 3px;
+  color: var(--ink-3);
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  vertical-align: middle;
+}
+
+.swagger-ui .info .title small pre {
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+}
+
+.swagger-ui .info .title small.version-stamp {
+  background: var(--signal);
+  border-color: var(--signal);
+  color: #fff;
+}
+
+.swagger-ui .info a,
+.swagger-ui .info .base-url,
+.swagger-ui .info .title a {
+  color: var(--signal-ink);
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.swagger-ui .info .markdown p,
+.swagger-ui .info .markdown li {
+  color: var(--ink-2);
+}
+
+.swagger-ui .scheme-container {
+  background: var(--panel);
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  box-shadow: none;
+  padding: 18px 0;
+}
+
+.swagger-ui .scheme-container .schemes > label {
+  color: var(--ink-3);
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+.swagger-ui select {
+  background: var(--panel-2);
+  border: 1px solid var(--line-strong);
+  border-radius: 3px;
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 12px;
+  box-shadow: none;
+}
+
+.swagger-ui .opblock-tag-section {
+  border-bottom: 1px solid var(--line);
+}
+
+.swagger-ui .opblock-tag {
+  border-bottom: none;
+  color: var(--ink);
+  font-family: var(--display);
+  font-size: 24px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+
+.swagger-ui .opblock-tag:hover {
+  background: var(--panel);
+}
+
+.swagger-ui .opblock-tag small {
+  color: var(--ink-3);
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  text-transform: none;
+}
+
+.swagger-ui .opblock-tag svg {
+  fill: var(--ink-3);
+}
+
+.swagger-ui .opblock {
+  background: var(--panel);
+  border: 1px solid var(--line-strong);
+  border-radius: 3px;
+  box-shadow: none;
+  margin: 0 0 8px;
+}
+
+.swagger-ui .opblock .opblock-summary {
+  border-bottom: none;
+  padding: 6px 10px;
+}
+
+/* Swagger tints each method's block; keep the panel neutral and let the
+   method badge carry the colour. */
+.swagger-ui .opblock.opblock-get,
+.swagger-ui .opblock.opblock-post,
+.swagger-ui .opblock.opblock-put,
+.swagger-ui .opblock.opblock-patch,
+.swagger-ui .opblock.opblock-delete,
+.swagger-ui .opblock.opblock-head,
+.swagger-ui .opblock.opblock-options,
+.swagger-ui .opblock.opblock-deprecated {
+  background: var(--panel);
+  border-color: var(--line-strong);
+}
+
+.swagger-ui .opblock.opblock-get .opblock-summary,
+.swagger-ui .opblock.opblock-post .opblock-summary,
+.swagger-ui .opblock.opblock-put .opblock-summary,
+.swagger-ui .opblock.opblock-patch .opblock-summary,
+.swagger-ui .opblock.opblock-delete .opblock-summary {
+  border-color: var(--line);
+}
+
+.swagger-ui .opblock .opblock-summary-method {
+  border-radius: 2px;
+  color: #0b0d0e;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  min-width: 74px;
+  text-shadow: none;
+}
+
+.swagger-ui .opblock.opblock-get .opblock-summary-method {
+  background: var(--win);
+}
+.swagger-ui .opblock.opblock-post .opblock-summary-method {
+  background: var(--signal);
+  color: #fff;
+}
+.swagger-ui .opblock.opblock-put .opblock-summary-method {
+  background: var(--warn);
+}
+.swagger-ui .opblock.opblock-patch .opblock-summary-method {
+  background: #66f0ff;
+}
+.swagger-ui .opblock.opblock-delete .opblock-summary-method {
+  background: var(--loss);
+}
+
+.swagger-ui .opblock .opblock-summary-path,
+.swagger-ui .opblock .opblock-summary-path__deprecated {
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 13px;
+}
+
+.swagger-ui .opblock .opblock-summary-description {
+  color: var(--ink-3);
+  font-size: 12px;
+}
+
+.swagger-ui .opblock.is-open .opblock-summary {
+  border-bottom: 1px solid var(--line);
+}
+
+.swagger-ui .opblock .opblock-body {
+  background: var(--panel);
+}
+
+.swagger-ui .opblock-description-wrapper p,
+.swagger-ui .opblock-external-docs-wrapper p,
+.swagger-ui .opblock-title_normal p {
+  color: var(--ink-2);
+}
+
+.swagger-ui .opblock-section-header {
+  background: var(--panel-2);
+  border-bottom: 1px solid var(--line);
+  box-shadow: none;
+}
+
+.swagger-ui .opblock .opblock-section-header {
+  background: var(--panel-2);
+  border-bottom: 1px solid var(--line);
+  box-shadow: none;
+}
+
+.swagger-ui .tab,
+.swagger-ui .tab li,
+.swagger-ui .model-example,
+.swagger-ui .model-example .tab {
+  color: var(--ink-2);
+}
+
+.swagger-ui .tab li.active,
+.swagger-ui .tab li.active a {
+  border-color: var(--signal);
+  color: var(--ink);
+}
+
+.swagger-ui .tab li a {
+  color: var(--ink-2);
+}
+
+.swagger-ui .opblock-section-header h4,
+.swagger-ui .opblock-section-header label {
+  color: var(--ink-3);
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+.swagger-ui .opblock .opblock-section-header h4,
+.swagger-ui .opblock .opblock-section-header label {
+  color: var(--ink-3);
+}
+
+.swagger-ui .opblock-section-header h4 small {
+  color: var(--loss);
+}
+
+.swagger-ui .tab li.active::after {
+  background: var(--signal);
+}
+
+/* The "Parameters"/"Request body" title underline is method-tinted too. */
+.swagger-ui .opblock-section-header .tab-item.active h4 span::after {
+  background: var(--signal) !important;
+}
+
+.swagger-ui .opblock-summary-control:focus {
+  outline: none;
+}
+
+.swagger-ui .opblock-summary-control:focus-visible {
+  outline: 2px solid var(--signal);
+  outline-offset: 1px;
+}
+
+.swagger-ui button:focus-visible,
+.swagger-ui .opblock-summary:focus-visible {
+  outline: 2px solid var(--signal);
+  outline-offset: 1px;
+}
+
+.swagger-ui table thead tr td,
+.swagger-ui table thead tr th {
+  border-bottom: 1px solid var(--line);
+  color: var(--ink-3);
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+.swagger-ui .parameters-col_description p,
+.swagger-ui .parameters-col_description div {
+  color: var(--ink-2);
+}
+
+.swagger-ui .parameter__name {
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.swagger-ui .parameter__name.required span {
+  color: var(--loss);
+}
+
+.swagger-ui .parameter__type,
+.swagger-ui .parameter__in {
+  color: var(--ink-3);
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.swagger-ui input[type="text"],
+.swagger-ui input[type="password"],
+.swagger-ui input[type="search"],
+.swagger-ui input[type="email"],
+.swagger-ui textarea {
+  background: var(--panel-2);
+  border: 1px solid var(--line-strong);
+  border-radius: 3px;
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.swagger-ui .btn {
+  background: var(--panel-2);
+  border: 1px solid var(--line-strong);
+  border-radius: 3px;
+  box-shadow: none;
+  color: var(--ink-2);
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.swagger-ui .btn:hover {
+  background: var(--panel-3);
+  color: var(--ink);
+}
+
+.swagger-ui .btn.execute {
+  background: var(--signal);
+  border-color: var(--signal);
+  color: #fff;
+}
+
+.swagger-ui .btn.execute:hover {
+  background: var(--signal-ink);
+  border-color: var(--signal-ink);
+}
+
+.swagger-ui .btn.authorize {
+  background: transparent;
+  border-color: var(--signal);
+  color: var(--signal-ink);
+}
+
+.swagger-ui .btn.authorize svg {
+  fill: var(--signal-ink);
+}
+
+.swagger-ui .btn.authorize.locked {
+  border-color: var(--win);
+  color: var(--win);
+}
+
+.swagger-ui .btn.authorize.locked svg {
+  fill: var(--win);
+}
+
+.swagger-ui .responses-inner h4,
+.swagger-ui .responses-inner h5 {
+  color: var(--ink-3);
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+.swagger-ui .response-col_status {
+  color: var(--ink);
+  font-family: var(--mono);
+}
+
+.swagger-ui .response-col_description,
+.swagger-ui .response-col_links {
+  color: var(--ink-2);
+}
+
+.swagger-ui .response-col_description .markdown p,
+.swagger-ui .response-col_description .markdown li {
+  color: var(--ink-2);
+}
+
+.swagger-ui .model-box {
+  background: var(--panel-2);
+  border-radius: 3px;
+}
+
+.swagger-ui .model,
+.swagger-ui .model-title,
+.swagger-ui .model-toggle {
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.swagger-ui .property-row,
+.swagger-ui .model .property {
+  color: var(--ink-2);
+}
+
+.swagger-ui section.models {
+  background: var(--panel);
+  border: 1px solid var(--line-strong);
+  border-radius: 3px;
+}
+
+.swagger-ui section.models .model-container {
+  background: var(--panel-2);
+  border-radius: 3px;
+}
+
+.swagger-ui section.models .model-container:hover {
+  background: var(--panel-3);
+}
+
+.swagger-ui .highlight-code,
+.swagger-ui .microlight {
+  background: #0d1113 !important;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  color: var(--ink-2) !important;
+}
+
+.swagger-ui .highlight-code pre,
+.swagger-ui .microlight code {
+  background: transparent !important;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.swagger-ui .copy-to-clipboard {
+  background: var(--panel-2);
+}
+
+.swagger-ui .copy-to-clipboard button {
+  background: transparent;
+}
+
+.swagger-ui .dialog-ux .modal-ux {
+  background: var(--panel);
+  border: 1px solid var(--line-strong);
+  border-radius: 3px;
+  box-shadow: none;
+}
+
+.swagger-ui .dialog-ux .modal-ux-header {
+  border-bottom: 1px solid var(--line);
+}
+
+.swagger-ui .dialog-ux .modal-ux-header h3 {
+  color: var(--ink);
+  font-family: var(--display);
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+
+.swagger-ui .dialog-ux .modal-ux-content p,
+.swagger-ui .dialog-ux .modal-ux-content label {
+  color: var(--ink-2);
+}
+
+.swagger-ui .errors-wrapper {
+  background: rgba(232, 103, 103, 0.12);
+  border: 1px solid var(--loss);
+}
+
+.swagger-ui .errors-wrapper .errors h4,
+.swagger-ui .errors-wrapper .errors small {
+  color: var(--loss);
+}
+
+.swagger-ui .loading-container .loading::after {
+  border-color: var(--signal) transparent transparent;
+}
+
+/* ── ReDoc ──────────────────────────────────────────────────── */
+
+.redoc-wrap,
+.redoc-wrap [class*="api-content"] {
+  background: transparent;
+}
+
+.redoc-wrap h1,
+.redoc-wrap h2,
+.redoc-wrap h3,
+.redoc-wrap h4,
+.redoc-wrap h5 {
+  font-family: var(--display);
+  letter-spacing: 0.01em;
+}
+
+.redoc-wrap code,
+.redoc-wrap pre,
+.redoc-wrap kbd {
+  font-family: var(--mono);
+}

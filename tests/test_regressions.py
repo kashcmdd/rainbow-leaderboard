@@ -512,6 +512,15 @@ class TestApiDocs:
         assert "/static/swagger/redoc.standalone.js" in r.text
         assert "cdn.jsdelivr.net" not in r.text
 
+    async def test_docs_use_the_site_theme(self, anon_client):
+        for path in ("/docs", "/redoc"):
+            r = await anon_client.get(path)
+            assert r.status_code == 200, path
+            assert "/static/swagger/vantage-docs.css" in r.text, path
+            assert "fonts.googleapis.com/css2" in r.text, path
+        assert (await anon_client.get("/static/swagger/vantage-docs.css")).status_code == 200
+        assert "theme=" in (await anon_client.get("/redoc")).text
+
     async def test_docs_assets_are_served(self, anon_client):
         js = await anon_client.get("/static/swagger/swagger-ui-bundle.js")
         assert js.status_code == 200

@@ -1,9 +1,11 @@
+import json
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from fastapi import FastAPI, Request
 from fastapi.openapi.docs import get_redoc_html, get_swagger_ui_html
+from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import text
@@ -104,27 +106,82 @@ SWAGGER_JS = "/static/swagger/swagger-ui-bundle.js"
 SWAGGER_CSS = "/static/swagger/swagger-ui.css"
 REDOC_JS = "/static/swagger/redoc.standalone.js"
 DOCS_FAVICON = "/static/favicon.svg"
+DOCS_CSS = "/static/swagger/vantage-docs.css"
+DOCS_FONTS = (
+    "https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600"
+    "&family=IBM+Plex+Sans:wght@400;500;600"
+    "&family=JetBrains+Mono:wght@400;500;600&display=swap"
+)
+REDOC_THEME = {
+    "colors": {
+        "primary": {"main": "#e8197d"},
+        "success": {"main": "#59d38c"},
+        "warning": {"main": "#e3b341"},
+        "error": {"main": "#e86767"},
+        "text": {"primary": "#e9edee", "secondary": "#a3adb1"},
+        "border": {"dark": "rgba(255,255,255,.16)", "light": "rgba(255,255,255,.075)"},
+        "http": {
+            "get": "#59d38c",
+            "post": "#e8197d",
+            "put": "#e3b341",
+            "delete": "#e86767",
+            "patch": "#66f0ff",
+        },
+    },
+    "typography": {
+        "fontSize": "14px",
+        "fontFamily": "IBM Plex Sans, system-ui, sans-serif",
+        "headings": {"fontFamily": "Barlow Condensed, system-ui, sans-serif", "fontWeight": "600"},
+        "code": {"fontFamily": "JetBrains Mono, monospace", "fontSize": "12px"},
+    },
+    "sidebar": {
+        "backgroundColor": "#101315",
+        "textColor": "#a3adb1",
+        "activeTextColor": "#e9edee",
+        "width": "260px",
+    },
+    "rightPanel": {"backgroundColor": "#101315", "textColor": "#a3adb1"},
+}
+
+
+def _theme_docs(html: str, replacements: tuple[tuple[str, str], ...] = ()) -> HTMLResponse:
+    """Load the site fonts and the Vantage docs overrides into a docs page."""
+    for old, new in replacements:
+        html = html.replace(old, new, 1)
+    head = (
+        '<link rel="preconnect" href="https://fonts.googleapis.com">'
+        '<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>'
+        f'<link rel="stylesheet" href="{DOCS_FONTS}">'
+        f'<link rel="stylesheet" href="{DOCS_CSS}">'
+    )
+    return HTMLResponse(content=html.replace("</head>", head + "</head>", 1))
 
 
 @app.get("/docs", include_in_schema=False)
 async def swagger_ui():
-    return get_swagger_ui_html(
+    html = get_swagger_ui_html(
         openapi_url=app.openapi_url,
         title=f"{settings.site_name} API",
         swagger_js_url=SWAGGER_JS,
         swagger_css_url=SWAGGER_CSS,
         swagger_favicon_url=DOCS_FAVICON,
     )
+    return _theme_docs(html.body.decode("utf-8"))
 
 
 @app.get("/redoc", include_in_schema=False)
 async def redoc_ui():
-    return get_redoc_html(
+    html = get_redoc_html(
         openapi_url=app.openapi_url,
         title=f"{settings.site_name} API",
         redoc_js_url=REDOC_JS,
         redoc_favicon_url=DOCS_FAVICON,
         with_google_fonts=False,
+    )
+    theme = json.dumps(REDOC_THEME)
+    return _theme_docs(
+        html.body.decode("utf-8"),
+        (("<redoc ", f"<redoc theme='{theme}' "),),
     )
 templates = Jinja2Templates(directory=Path(__file__).parent / "app" / "templates")
 templates.env.globals["site_name"] = settings.site_name
