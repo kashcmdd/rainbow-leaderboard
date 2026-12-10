@@ -493,3 +493,27 @@ class TestTournamentCorrectionGuard:
                                     json={"match_id": semis[0]["id"], "score_a": 4, "score_b": 13},
                                     headers=admin_headers)
         assert blocked.status_code in (400, 409), blocked.text
+
+
+class TestApiDocs:
+    async def test_swagger_ui_is_self_hosted(self, anon_client):
+        r = await anon_client.get("/docs")
+        assert r.status_code == 200, r.text
+        body = r.text
+        assert "/static/swagger/swagger-ui-bundle.js" in body
+        assert "/static/swagger/swagger-ui.css" in body
+        assert "/static/favicon.svg" in body
+        assert "cdn.jsdelivr.net" not in body
+        assert "fastapi.tiangolo.com" not in body
+
+    async def test_redoc_is_self_hosted(self, anon_client):
+        r = await anon_client.get("/redoc")
+        assert r.status_code == 200, r.text
+        assert "/static/swagger/redoc.standalone.js" in r.text
+        assert "cdn.jsdelivr.net" not in r.text
+
+    async def test_docs_assets_are_served(self, anon_client):
+        js = await anon_client.get("/static/swagger/swagger-ui-bundle.js")
+        assert js.status_code == 200
+        assert "javascript" in js.headers["content-type"]
+        assert (await anon_client.get("/static/favicon.svg")).status_code == 200

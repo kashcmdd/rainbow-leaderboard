@@ -3,6 +3,7 @@ from pathlib import Path
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from fastapi import FastAPI, Request
+from fastapi.openapi.docs import get_redoc_html, get_swagger_ui_html
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import text
@@ -95,7 +96,36 @@ async def lifespan(app: FastAPI):
     scheduler.shutdown(wait=False)
 
 
-app = FastAPI(title=settings.site_name, lifespan=lifespan)
+app = FastAPI(title=settings.site_name, lifespan=lifespan, docs_url=None, redoc_url=None)
+
+# API docs are served from the image, not a CDN: the CSP only allows 'self',
+# so the default Swagger UI (jsdelivr) renders a blank page.
+SWAGGER_JS = "/static/swagger/swagger-ui-bundle.js"
+SWAGGER_CSS = "/static/swagger/swagger-ui.css"
+REDOC_JS = "/static/swagger/redoc.standalone.js"
+DOCS_FAVICON = "/static/favicon.svg"
+
+
+@app.get("/docs", include_in_schema=False)
+async def swagger_ui():
+    return get_swagger_ui_html(
+        openapi_url=app.openapi_url,
+        title=f"{settings.site_name} API",
+        swagger_js_url=SWAGGER_JS,
+        swagger_css_url=SWAGGER_CSS,
+        swagger_favicon_url=DOCS_FAVICON,
+    )
+
+
+@app.get("/redoc", include_in_schema=False)
+async def redoc_ui():
+    return get_redoc_html(
+        openapi_url=app.openapi_url,
+        title=f"{settings.site_name} API",
+        redoc_js_url=REDOC_JS,
+        redoc_favicon_url=DOCS_FAVICON,
+        with_google_fonts=False,
+    )
 templates = Jinja2Templates(directory=Path(__file__).parent / "app" / "templates")
 templates.env.globals["site_name"] = settings.site_name
 templates.env.globals["public_base_url"] = settings.public_base_url
