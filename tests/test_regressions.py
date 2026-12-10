@@ -517,3 +517,11 @@ class TestApiDocs:
         assert js.status_code == 200
         assert "javascript" in js.headers["content-type"]
         assert (await anon_client.get("/static/favicon.svg")).status_code == 200
+
+
+class TestDocsCsp:
+    async def test_csp_allows_the_redoc_search_worker(self, anon_client):
+        r = await anon_client.get("/docs")
+        csp = r.headers["content-security-policy"]
+        assert "worker-src 'self' blob:" in csp, csp
+        assert "script-src 'self'" in csp
