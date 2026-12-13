@@ -10,7 +10,7 @@ from sqlalchemy.orm import selectinload
 from app.config import settings
 from app.csrf import csrf_protect
 from app.database import get_db
-from app.deps import require_admin, require_user
+from app.deps import require_admin, require_user, user_is_admin
 from app.models import Match, Player, Rating, RatingHistory, Season, SeasonSnapshot, Team, TeamMember
 from app.ranks import get_rank
 from app.schemas import AvatarSet, PlayerCreate, PlayerOut
@@ -41,9 +41,16 @@ async def create_player(body: PlayerCreate, db: AsyncSession = Depends(get_db), 
 
 
 @router.get("", response_model=list[PlayerOut])
-async def list_players(db: AsyncSession = Depends(get_db)):
+async def list_players(request: Request, db: AsyncSession = Depends(get_db)):
     result = await db.execute(select(Player).order_by(Player.username))
-    return result.scalars().all()
+    players = result.scalars().all()
+    # The admin panel marks owners by Discord id; nobody else needs the id.
+    if await user_is_admin(db, request.session.get("user")):
+        return players
+    return [
+        PlayerOut.model_validate(p).model_copy(update={"discord_id": None})
+        for p in players
+    ]
 
 
 @router.get("/compare")
@@ -99,7 +106,7 @@ async def compare_players(
             "id": str(player.id),
             "username": player.username,
             "avatar_url": player.avatar_url,
-            "discord_id": player.discord_id,
+            "discord_linked": bool(player.discord_id),
             "created_at": player.created_at.isoformat(),
             "ratings": ratings_list,
         }
@@ -279,7 +286,7 @@ async def get_player(player_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
         "id": str(player.id),
         "username": player.username,
         "avatar_url": player.avatar_url,
-        "discord_id": player.discord_id,
+        "discord_linked": bool(player.discord_id),
         "created_at": player.created_at.isoformat(),
         "ratings": ratings_list,
     }
@@ -337,7 +344,7 @@ async def set_avatar(
 
     # Auth: player can only update their own, admins can update anyone's
     session_user = request.session.get("user")
-    is_admin = session_user and session_user.get("is_admin")
+    is_admin = await user_is_admin(db, session_user)
     is_owner = session_user and (
         str(player.discord_id) == str(session_user["id"]) if player.discord_id else False
     )
@@ -395,7 +402,7 @@ async def remove_avatar(player_id: uuid.UUID, request: Request, db: AsyncSession
     if not player:
         raise HTTPException(status_code=404, detail="Player not found")
     session_user = request.session.get("user")
-    is_admin = session_user and session_user.get("is_admin")
+    is_admin = await user_is_admin(db, session_user)
     is_owner = session_user and (
         str(player.discord_id) == str(session_user["id"]) if player.discord_id else False
     )

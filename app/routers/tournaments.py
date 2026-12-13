@@ -479,6 +479,19 @@ async def report_tournament_match(tournament_id: uuid.UUID, body: dict, db: Asyn
     return {"status": "ok"}
 
 
+@router.post("/{tournament_id}/reopen")
+async def reopen_tournament(tournament_id: uuid.UUID, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect)):
+    t = await db.get(Tournament, tournament_id)
+    if not t:
+        raise HTTPException(status_code=404, detail="Tournament not found")
+    if t.status != "completed":
+        raise HTTPException(status_code=400, detail="Only a completed tournament can be reopened")
+    t.status = "active"
+    await _log_audit(db, admin_user, "reopen_tournament", target_name=t.name)
+    await db.commit()
+    return {"status": "active"}
+
+
 @router.post("/{tournament_id}/complete")
 async def complete_tournament(tournament_id: uuid.UUID, body: dict, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect)):
     tid = tournament_id

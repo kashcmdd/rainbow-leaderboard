@@ -542,6 +542,40 @@ async def get_season(season_id: uuid.UUID, db: AsyncSession = Depends(get_db), _
     }
 
 
+@router.post("/seasons")
+async def create_season(body: dict, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect)):
+    name = (body.get("name") or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Name is required")
+    try:
+        days = int(body.get("length_days", settings.season_length_days))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="length_days must be a number") from None
+    if not 1 <= days <= 3650:
+        raise HTTPException(status_code=400, detail="length_days must be between 1 and 3650")
+
+    active = (await db.execute(
+        select(Season).where(Season.status == "active").limit(1)
+    )).scalar_one_or_none()
+    if active:
+        raise HTTPException(status_code=409, detail=f"{active.name} is still active; close it first")
+
+    season = Season(
+        name=name[:128],
+        status="active",
+        end_date=datetime.now(timezone.utc) + timedelta(days=days),
+    )
+    db.add(season)
+    await _log_audit(db, admin_user, "start_season", target_name=season.name, details=f"{days} days")
+    await db.commit()
+    return {
+        "status": "active",
+        "id": str(season.id),
+        "name": season.name,
+        "end_date": season.end_date.isoformat(),
+    }
+
+
 @router.post("/close-season")
 async def close_season_endpoint(body: dict, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect)):
     from app.season_service import close_season

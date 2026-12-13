@@ -356,6 +356,7 @@ function renderManagement() {
   $('adminContent').insertAdjacentHTML('beforeend', `<div class="card p-5 mb-5 animate-slide-up" id="seasonSection"><h2 class="text-sm font-bold text-ink mb-1">Season Management</h2><p class="text-[10px] text-ink3 uppercase tracking-widest mb-4">Close the 1v1 season to archive its standings and reset 1v1 ELOs. Other formats keep their ratings.</p>
     <div class="flex flex-wrap gap-2">
       <input id="seasonName" class="bg-transparent border border-line rounded-lg px-3 py-2 text-xs text-ink placeholder-gray-600" placeholder="Season name..." value="Season" style="width:160px;">
+      <button id="startSeasonBtn" class="btn text-xs" style="border-color:var(--win);color:var(--win);">Start Season</button>
       <button id="closeSeasonBtn" class="btn text-xs" style="border-color:var(--warn);color:var(--warn);">Close Season</button>
     </div>
   </div>`);
@@ -730,6 +731,17 @@ function wireGlobal() {
   });
 
   // Season management
+  const startSeasonBtn = $('startSeasonBtn');
+  if (startSeasonBtn) startSeasonBtn.addEventListener('click', async () => {
+    const name = $('seasonName').value.trim() || 'Season 1';
+    const raw = await showTextPrompt('Season length in days');
+    const days = parseInt(raw, 10);
+    if (!days || days < 1) { toast('Enter a season length in days.', 'error'); return; }
+    await showModal('Start Season', `Start "${name}" for ${days} days?`, true);
+    const r = await window.apiFetch('/api/admin/seasons', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({name, length_days: days})});
+    if (r.ok) { toast('Season started.','success'); location.reload(); } else { const e=await r.json(); toast(e.detail||'Failed.','error'); }
+  });
+
   const closeSeasonBtn = $('closeSeasonBtn');
   if (closeSeasonBtn) closeSeasonBtn.addEventListener('click', async () => {
     const name = $('seasonName').value.trim() || 'Season';

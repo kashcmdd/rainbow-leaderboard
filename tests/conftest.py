@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 
+import pytest
 import pytest_asyncio
 from dotenv import load_dotenv
 
@@ -44,6 +45,16 @@ MOCK_SESSION = {
         "is_admin": True,
     }
 }
+
+
+@pytest.fixture(autouse=True)
+def _admin_by_allowlist(monkeypatch):
+    """The mock session is an admin because the allowlist says so.
+
+    Admin checks no longer trust the signed-cookie flag, which is only a UI
+    hint; production admins come from ADMIN_DISCORD_IDS or the player row.
+    """
+    monkeypatch.setattr(settings, "admin_discord_ids", [MOCK_SESSION["user"]["id"]])
 
 
 def _make_session_cookie(secret_key, session_data=MOCK_SESSION) -> str:

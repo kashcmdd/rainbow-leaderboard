@@ -30,14 +30,24 @@ def require_user(request: Request) -> dict:
     return user
 
 
+async def user_is_admin(db, session_user: dict | None) -> bool:
+    """Admin status from the database/allowlist, never from the session flag.
+
+    The session copy is refreshed on admin pages and by require_admin, but a
+    demoted admin must lose access immediately, not when the cookie is next
+    rewritten.
+    """
+    if not session_user:
+        return False
+    if session_user.get("id") in settings.admin_discord_ids:
+        return True
+    player = await player_for_discord_id(db, session_user["id"])
+    return bool(player and player.is_admin)
+
+
 async def require_admin(request: Request, db: AsyncSession = Depends(get_db)) -> dict:
     user = require_user(request)
-    discord_id = user["id"]
-
-    is_admin = discord_id in settings.admin_discord_ids
-    if not is_admin:
-        player = await player_for_discord_id(db, discord_id)
-        is_admin = player is not None and player.is_admin
+    is_admin = await user_is_admin(db, user)
 
     if not is_admin:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not an admin")

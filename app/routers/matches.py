@@ -14,7 +14,7 @@ from app import glicko2
 from app.config import settings
 from app.csrf import csrf_protect
 from app.database import get_db
-from app.deps import player_for_discord_id
+from app.deps import player_for_discord_id, user_is_admin
 from app.models import Match, Player, Rating, RatingHistory, Team, TeamMember
 from app.ranks import recalculate_top_positions
 from app.ratelimit import rate_limit
@@ -404,11 +404,7 @@ async def report_match(
     team_b = await _find_or_create_team(db, body.format, team_b_players)
 
     # Admin reports are trusted; player reports wait for the opponent.
-    trusted = (
-        bool(reporter_player and reporter_player.is_admin)
-        or bool(session_user.get("is_admin"))
-        or reporter_did in settings.admin_discord_ids
-    )
+    trusted = await user_is_admin(db, session_user)
     pending = settings.require_match_confirmation and not trusted
     now = datetime.now(timezone.utc)
     match = Match(
@@ -502,7 +498,7 @@ async def _viewer(db: AsyncSession, request: Request):
     if not session_user:
         return None, False
     player = await player_for_discord_id(db, session_user["id"])
-    is_admin = bool(player and player.is_admin) or bool(session_user.get("is_admin")) or session_user["id"] in settings.admin_discord_ids
+    is_admin = await user_is_admin(db, session_user)
     return player, is_admin
 
 
@@ -850,7 +846,7 @@ async def get_match(match_id: uuid.UUID, request: Request, db: AsyncSession = De
     player = None
     if session_user:
         player = await player_for_discord_id(db, session_user["id"])
-    is_admin = bool(player and player.is_admin) or bool(session_user and session_user.get("is_admin")) or bool(session_user and session_user["id"] in settings.admin_discord_ids)
+    is_admin = await user_is_admin(db, session_user)
     is_participant = bool(player) and str(player.id) in (_members(match.team_a) | _members(match.team_b))
     can_confirm = match.status in ("pending", "disputed") and (is_admin or (is_participant and match.reported_by != (session_user or {}).get("id")))
     if match.status == "disputed" and not is_admin:

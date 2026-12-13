@@ -12,6 +12,7 @@ from sqlalchemy import text
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.sessions import SessionMiddleware
 
+from app import __version__
 from app.config import settings
 from app.csrf import router as csrf_router
 from app.database import engine
@@ -98,7 +99,47 @@ async def lifespan(app: FastAPI):
     scheduler.shutdown(wait=False)
 
 
-app = FastAPI(title=settings.site_name, lifespan=lifespan, docs_url=None, redoc_url=None)
+OPENAPI_TAGS = [
+    {"name": "pages", "description": "Server-rendered HTML pages."},
+    {"name": "auth", "description": "Discord OAuth sign-in, the optional dev route, and logout."},
+    {"name": "players", "description": "Profiles, 1v1-5v5 ratings, avatars and head-to-head records."},
+    {"name": "matches", "description": "Report, preview, confirm and dispute results, plus match history."},
+    {"name": "leaderboard", "description": "Standings by format, team standings, rank filters, season archives and exports."},
+    {"name": "teams", "description": "Named rosters with captains, reused across matches."},
+    {"name": "tournaments", "description": "Seeded brackets, result reporting and champions."},
+    {"name": "admin", "description": "Player, match, season and tournament management. Requires an admin session."},
+    {"name": "activity", "description": "Recent matches and new players for the home page."},
+    {"name": "stats", "description": "Headline counts for the landing page."},
+    {"name": "og", "description": "Generated 1200x630 match share cards."},
+    {"name": "csrf", "description": "CSRF token for mutating requests."},
+]
+
+API_DESCRIPTION = """
+A self-hosted competitive ladder for Rainbow Six communities.
+
+- **Glicko-2** ratings behind an ELO display, 1v1 through 5v5. Win/loss only;
+  inactivity inflates rating deviation instead of decaying the rating.
+- **Match integrity**: reported results stay off the ladder until the opposing
+  team or an admin confirms them.
+- **Seasons**, **tournaments** and **managed teams**.
+- Session auth through Discord OAuth. Mutating calls need the `X-CSRF-Token`
+  header from `GET /api/csrf/token`.
+"""
+
+app = FastAPI(
+    title=settings.site_name,
+    version=__version__,
+    description=API_DESCRIPTION,
+    lifespan=lifespan,
+    docs_url=None,
+    redoc_url=None,
+    openapi_tags=OPENAPI_TAGS,
+    license_info={
+        "name": "MIT",
+        "url": "https://github.com/kashcmdd/rainbow-leaderboard/blob/main/LICENSE",
+    },
+    servers=[{"url": settings.public_base_url}] if settings.public_base_url else None,
+)
 
 # API docs are served from the image, not a CDN: the CSP only allows 'self',
 # so the default Swagger UI (jsdelivr) renders a blank page.
@@ -199,6 +240,9 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
         response.headers["X-XSS-Protection"] = "0"
+        if settings.cookie_secure:
+            # The deployment is served over TLS; no reason to allow plain HTTP.
+            response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
         response.headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: https:; font-src 'self' https://fonts.gstatic.com; connect-src 'self'; worker-src 'self' blob:; frame-src 'none'; object-src 'none'"
         return response
 

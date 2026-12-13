@@ -317,7 +317,7 @@ function renderProfile(root, state) {
         renderStatCell('Matches', totPlayed.toLocaleString()) +
         renderStatCell('Best ELO', elo.toLocaleString()) +
         renderStatCell('Best rank', best ? best.rank_title : '—') +
-        renderStatCell('Discord', p.discord_id ? 'Linked' : '—') +
+        renderStatCell('Discord', p.discord_linked ? 'Linked' : '—') +
         '</div>' +
         renderMilestones(best, totWins, totPlayed) +
         '</section>';

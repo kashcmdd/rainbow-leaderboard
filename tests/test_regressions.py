@@ -13,11 +13,11 @@ from conftest import _make_session_cookie
 ADMIN_DISCORD_ID = "1415420243836407878"
 
 
-def _client_for(discord_id, username="Probe"):
+def _client_for(discord_id, username="Probe", is_admin=False):
     from main import app
     ac = AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
     ac.cookies.set("session", _make_session_cookie(settings.secret_key, {
-        "user": {"id": discord_id, "username": username, "avatar": None, "is_admin": False}
+        "user": {"id": discord_id, "username": username, "avatar": None, "is_admin": is_admin}
     }))
     return ac
 
@@ -618,3 +618,127 @@ class TestQueryValidation:
         today = datetime.now(timezone.utc).date().isoformat()
         rows = (await client.get(f"/api/matches?date_from={today}&date_to={today}")).json()
         assert len(rows) == 1, rows
+
+
+class TestAdminTrust:
+    async def test_stale_flag_does_not_grant_admin(self, client, admin_headers, admin_allowlist):
+        p = await _player(client, admin_headers, "stale-admin")
+        stale = _client_for("950001", "StaleAdmin", is_admin=True)
+        try:
+            token = await _csrf(stale)
+            r = await stale.post(f"/api/admin/players/{p['id']}/adjust-elo",
+                                 json={"amount": 5, "reason": "stale"},
+                                 headers={"X-CSRF-Token": token})
+            assert r.status_code == 403, r.text
+            r = await stale.post(f"/api/players/{p['id']}/avatar",
+                                 json={"url": "https://example.test/a.png"},
+                                 headers={"X-CSRF-Token": token})
+            assert r.status_code == 403, r.text
+        finally:
+            await stale.aclose()
+
+    async def test_database_promotion_works_without_the_flag(self, client, admin_headers, admin_allowlist):
+        p = await _player(client, admin_headers, "promoted")
+        r = await client.patch(f"/api/players/{p['id']}", json={"discord_id": "950002"}, headers=admin_headers)
+        assert r.status_code == 200, r.text
+        r = await client.post(f"/api/admin/players/{p['id']}/toggle-admin", headers=admin_headers)
+        assert r.status_code == 200 and r.json()["is_admin"] is True, r.text
+
+        promoted = _client_for("950002", "promoted")  # cookie still says is_admin False
+        try:
+            r = await promoted.post(f"/api/admin/players/{p['id']}/adjust-elo",
+                                    json={"amount": 5, "reason": "db admin"},
+                                    headers={"X-CSRF-Token": await _csrf(promoted)})
+            assert r.status_code == 200, r.text
+        finally:
+            await promoted.aclose()
+
+
+class TestDiscordIdPrivacy:
+    async def test_public_endpoints_hide_the_discord_id(self, client, admin_headers, admin_allowlist, anon_client):
+        p = await _player(client, admin_headers, "id-probe")
+        r = await client.patch(f"/api/players/{p['id']}", json={"discord_id": "960001"}, headers=admin_headers)
+        assert r.status_code == 200
+
+        public = (await anon_client.get("/api/players")).json()
+        assert all(row["discord_id"] is None for row in public), public
+
+        detail = (await anon_client.get(f"/api/players/{p['id']}")).json()
+        assert "discord_id" not in detail
+        assert detail["discord_linked"] is True
+
+        cmp = (await anon_client.get(f"/api/players/compare?player1={p['id']}&player2={p['id']}")).json()
+        assert "discord_id" not in cmp["player1"]
+
+        admin_list = (await client.get("/api/players")).json()
+        assert next(row for row in admin_list if row["id"] == p["id"])["discord_id"] == "960001"
+
+
+class TestApiMetadata:
+    async def test_openapi_carries_version_description_and_tags(self, anon_client):
+        spec = (await anon_client.get("/openapi.json")).json()
+        assert spec["info"]["version"] == "1.0.0"
+        assert "Glicko-2" in spec["info"]["description"]
+        assert spec["info"]["license"]["name"] == "MIT"
+        tags = {tag["name"] for tag in spec.get("tags", [])}
+        assert {"players", "matches", "leaderboard", "admin"} <= tags
+
+    async def test_hsts_only_when_cookies_are_secure(self, anon_client, monkeypatch):
+        assert "strict-transport-security" not in (await anon_client.get("/healthz")).headers
+        monkeypatch.setattr(settings, "cookie_secure", True)
+        r = await anon_client.get("/healthz")
+        assert "max-age=31536000" in r.headers["strict-transport-security"]
+
+
+class TestTournamentReopen:
+    async def test_completed_tournament_can_be_reopened_and_corrected(self, client, admin_headers, admin_allowlist):
+        tid = await _start_tournament(client, admin_headers, "Reopen Cup", [f"reo{i}" for i in range(4)])
+        detail = (await client.get(f"/api/tournaments/{tid}")).json()
+        for semi in [m for m in detail["matches"] if m["round"] == 1]:
+            r = await client.post(f"/api/tournaments/{tid}/report-match",
+                                  json={"match_id": semi["id"], "score_a": 13, "score_b": 4},
+                                  headers=admin_headers)
+            assert r.status_code == 200, r.text
+
+        detail = (await client.get(f"/api/tournaments/{tid}")).json()
+        final = next(m for m in detail["matches"] if m["round"] == 2)
+        r = await client.post(f"/api/tournaments/{tid}/report-match",
+                              json={"match_id": final["id"], "score_a": 13, "score_b": 5},
+                              headers=admin_headers)
+        assert r.status_code == 200, r.text
+        assert (await client.get(f"/api/tournaments/{tid}")).json()["status"] == "completed"
+
+        reopen = await client.post(f"/api/tournaments/{tid}/reopen", headers=admin_headers)
+        assert reopen.status_code == 200, reopen.text
+        assert (await client.get(f"/api/tournaments/{tid}")).json()["status"] == "active"
+
+        fix = await client.post(f"/api/tournaments/{tid}/report-match",
+                                json={"match_id": final["id"], "score_a": 5, "score_b": 13},
+                                headers=admin_headers)
+        assert fix.status_code == 200, fix.text
+        detail = (await client.get(f"/api/tournaments/{tid}")).json()
+        assert detail["status"] == "completed"
+        assert next(m for m in detail["matches"] if m["id"] == final["id"])["winner_name"] == final["team_b_name"]
+
+
+class TestSeasonStart:
+    async def test_start_a_season_once(self, client, admin_headers, admin_allowlist):
+        r = await client.post("/api/admin/seasons",
+                              json={"name": "Season 1", "length_days": 60}, headers=admin_headers)
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["status"] == "active" and body["name"] == "Season 1"
+
+        seasons = (await client.get("/api/admin/seasons")).json()
+        active = [s for s in seasons if s["status"] == "active"]
+        assert [s["name"] for s in active] == ["Season 1"]
+
+        again = await client.post("/api/admin/seasons",
+                                  json={"name": "Season 2", "length_days": 60}, headers=admin_headers)
+        assert again.status_code == 409, again.text
+
+    async def test_season_length_is_validated(self, client, admin_headers, admin_allowlist):
+        for days in (0, -5, 99999):
+            r = await client.post("/api/admin/seasons",
+                                  json={"name": "Bad", "length_days": days}, headers=admin_headers)
+            assert r.status_code == 400, (days, r.text)
