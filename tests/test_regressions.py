@@ -534,3 +534,87 @@ class TestDocsCsp:
         csp = r.headers["content-security-policy"]
         assert "worker-src 'self' blob:" in csp, csp
         assert "script-src 'self'" in csp
+
+
+PNG = bytes.fromhex(
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+    "0000000d4944415478da63f8cfc0f01f00050001ff9d5d9d2b0000000049454e44ae426082"
+)
+
+
+class TestDeploymentDetails:
+    async def test_avatar_upload_uses_the_public_origin(self, client, admin_headers, monkeypatch):
+        monkeypatch.setattr(settings, "public_base_url", "https://vantage.example")
+        p = await _player(client, admin_headers, "avatar-origin")
+        r = await client.post(
+            f"/api/players/{p['id']}/avatar",
+            files={"file": ("a.png", PNG, "image/png")},
+            headers={"X-CSRF-Token": admin_headers["X-CSRF-Token"]},
+        )
+        assert r.status_code == 200, r.text
+        assert r.json()["avatar_url"].startswith("https://vantage.example/static/avatars/")
+
+    async def test_rate_limit_keys_on_the_forwarded_client(self, anon_client):
+        first = {"X-Forwarded-For": "203.0.113.9"}
+        for _ in range(20):
+            assert (await anon_client.get("/auth/discord", headers=first)).status_code == 302
+        assert (await anon_client.get("/auth/discord", headers=first)).status_code == 429
+        other = {"X-Forwarded-For": "203.0.113.10"}
+        assert (await anon_client.get("/auth/discord", headers=other)).status_code == 302
+
+    async def test_login_page_reports_missing_oauth(self, anon_client, monkeypatch):
+        monkeypatch.setattr(settings, "discord_client_id", "")
+        monkeypatch.setattr(settings, "discord_client_secret", "")
+        page = await anon_client.get("/auth/login")
+        assert "Sign-in is not configured" in page.text
+        assert "/auth/discord" not in page.text
+        redirect = await anon_client.get("/auth/discord")
+        assert redirect.status_code == 302
+        assert "error=not_configured" in redirect.headers["location"]
+
+        monkeypatch.setattr(settings, "discord_client_id", "1234")
+        monkeypatch.setattr(settings, "discord_client_secret", "secret")
+        page = await anon_client.get("/auth/login")
+        assert "Sign in with Discord" in page.text
+        redirect = await anon_client.get("/auth/discord")
+        assert redirect.status_code == 302
+        assert "discord.com/api/oauth2/authorize" in redirect.headers["location"]
+
+    async def test_season_standings_skip_players_who_never_played(self, client, admin_headers, admin_allowlist):
+        await _player(client, admin_headers, "sea-a")
+        await _player(client, admin_headers, "sea-b")
+        await _player(client, admin_headers, "sea-c")
+        assert (await _report(client, admin_headers, "sea-a", "sea-b", 3, 1)).status_code == 200
+
+        r = await client.post("/api/admin/close-season", json={"name": "Probe Season"}, headers=admin_headers)
+        assert r.status_code == 200, r.text
+
+        seasons = (await client.get("/api/leaderboard/seasons/list")).json()
+        archived = next(s for s in seasons if s["name"] == "Probe Season")
+        assert archived["status"] == "archived"
+        detail = (await client.get(f"/api/leaderboard/seasons/{archived['id']}")).json()
+        assert {s["player_name"] for s in detail["standings"]} == {"sea-a", "sea-b"}
+
+        for name in ("sea-a", "sea-b", "sea-c"):
+            rating = await _rating(client, name)
+            assert rating["elo"] == settings.starting_elo, (name, rating)
+            assert rating["matches_played"] == 0
+
+
+class TestQueryValidation:
+    async def test_bad_match_filters_answer_4xx(self, anon_client):
+        assert (await anon_client.get("/api/matches?limit=-1")).status_code == 422
+        assert (await anon_client.get("/api/matches?limit=0")).status_code == 422
+        assert (await anon_client.get("/api/matches?date_from=nope")).status_code == 400
+        assert (await anon_client.get("/api/matches?date_to=2026-13-45")).status_code == 400
+        assert (await anon_client.get("/api/matches?limit=1")).status_code == 200
+
+    async def test_date_filter_includes_today(self, client, admin_headers):
+        from datetime import datetime, timezone
+
+        await _player(client, admin_headers, "date-a")
+        await _player(client, admin_headers, "date-b")
+        assert (await _report(client, admin_headers, "date-a", "date-b", 3, 1)).status_code == 200
+        today = datetime.now(timezone.utc).date().isoformat()
+        rows = (await client.get(f"/api/matches?date_from={today}&date_to={today}")).json()
+        assert len(rows) == 1, rows

@@ -1,7 +1,7 @@
 import json
 import logging
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Optional
 
 import httpx
@@ -88,6 +88,21 @@ async def _rating_for(db: AsyncSession, player_id: str, format: str, create: boo
                     rd=settings.starting_rd, volatility=settings.starting_volatility,
                     wins=0, losses=0, matches_played=0)
     return rating
+
+
+def _parse_day(value: str) -> date:
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Dates must be YYYY-MM-DD") from None
+
+
+def _day_start(value: str) -> datetime:
+    return datetime.combine(_parse_day(value), time.min, tzinfo=timezone.utc)
+
+
+def _day_end(value: str) -> datetime:
+    return datetime.combine(_parse_day(value), time.max, tzinfo=timezone.utc)
 
 
 def _validate_scores(score_a: int, score_b: int) -> None:
@@ -734,7 +749,7 @@ async def preview_match(
 async def list_matches(
     format: Optional[str] = None,
     player_id: Optional[str] = None,
-    limit: int = 50,
+    limit: int = Query(50, ge=1, le=200),
     date_from: Optional[str] = Query(None),
     date_to: Optional[str] = Query(None),
     opponent_id: Optional[str] = Query(None),
@@ -751,9 +766,9 @@ async def list_matches(
         q = q.where(Match.format == format)
 
     if date_from:
-        q = q.where(Match.played_at >= f"{date_from}T00:00:00")
+        q = q.where(Match.played_at >= _day_start(date_from))
     if date_to:
-        q = q.where(Match.played_at <= f"{date_to}T23:59:59")
+        q = q.where(Match.played_at <= _day_end(date_to))
 
     if opponent_id:
         opponent_team_ids = select(TeamMember.team_id).where(TeamMember.player_id == opponent_id)

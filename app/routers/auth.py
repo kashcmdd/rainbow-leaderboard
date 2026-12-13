@@ -42,11 +42,15 @@ async def login(request: Request):
     user = request.session.get("user")
     if user:
         return RedirectResponse(url="/", status_code=302)
-    return templates.TemplateResponse(request, "login.html")
+    return templates.TemplateResponse(request, "login.html", {
+        "discord_login_enabled": bool(settings.discord_client_id),
+    })
 
 
 @router.get("/discord")
 async def discord_login(request: Request, _rl: None = Depends(rate_limit(20, 60))):
+    if not settings.discord_client_id or not settings.discord_client_secret:
+        return RedirectResponse(url="/auth/login?error=not_configured", status_code=302)
     state = secrets.token_urlsafe(32)
     request.session["oauth_state"] = state
     params = {

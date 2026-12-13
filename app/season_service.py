@@ -26,11 +26,17 @@ async def close_season(
         db.add(current)
         await db.flush()
 
-    ratings = (await db.execute(
+    all_ratings = (await db.execute(
         select(Rating)
         .where(Rating.format == "1v1", Rating.player_id.isnot(None))
         .order_by(Rating.elo.desc())
     )).scalars().all()
+    # Standings only list players who played; an untouched account must not
+    # outrank the field or become "champion" on a starting rating.
+    ratings = [
+        r for r in all_ratings
+        if (r.matches_played or 0) > 0 or (r.wins or 0) + (r.losses or 0) > 0
+    ]
 
     for pos, rating in enumerate(ratings, 1):
         player = await db.get(Player, rating.player_id)
@@ -60,7 +66,7 @@ async def close_season(
     )
     db.add(new_season)
 
-    for rating in ratings:
+    for rating in all_ratings:
         rating.elo = settings.starting_elo
         rating.wins = 0
         rating.losses = 0

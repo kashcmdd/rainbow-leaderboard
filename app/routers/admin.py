@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import func, or_, select
 from sqlalchemy import update as sa_update
@@ -194,7 +194,7 @@ async def integrity_report(db: AsyncSession = Depends(get_db), _: dict = Depends
     return {"repeat_pairings": repeats, "lopsided": lopsided, "reporter_volume": volume, "window_days": 7}
 
 @router.get("/matches")
-async def get_recent_matches(limit: int = 50, db: AsyncSession = Depends(get_db), _: dict = Depends(require_admin)):
+async def get_recent_matches(limit: int = Query(50, ge=1, le=200), db: AsyncSession = Depends(get_db), _: dict = Depends(require_admin)):
     result = await db.execute(
         select(Match)
         .options(
@@ -386,7 +386,7 @@ async def toggle_admin(player_id: uuid.UUID, db: AsyncSession = Depends(get_db),
 
 
 @router.get("/audit-log")
-async def get_audit_log(limit: int = 100, db: AsyncSession = Depends(get_db), _: dict = Depends(require_admin)):
+async def get_audit_log(limit: int = Query(100, ge=1, le=500), db: AsyncSession = Depends(get_db), _: dict = Depends(require_admin)):
     result = await db.execute(
         select(AuditLog).order_by(AuditLog.created_at.desc()).limit(limit)
     )
@@ -481,7 +481,8 @@ async def admin_set_avatar(player_id: uuid.UUID, request: Request, db: AsyncSess
     filename = f"{player_id}_{uuid.uuid4().hex[:8]}{ext}"
     filepath = AVATAR_DIR / filename
     filepath.write_bytes(contents)
-    avatar_url = str(request.base_url) + f"static/avatars/{filename}"
+    base = (settings.public_base_url or str(request.base_url)).rstrip("/")
+    avatar_url = f"{base}/static/avatars/{filename}"
     player.avatar_url = avatar_url
     await _log_audit(db, admin_user, "set_avatar", target_id=player_id, target_name=player.username)
     await db.commit()

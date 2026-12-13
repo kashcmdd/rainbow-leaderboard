@@ -355,7 +355,8 @@ async def set_avatar(
         filename = f"{player_id}_{uuid.uuid4().hex[:8]}{ext}"
         filepath = AVATAR_DIR / filename
         filepath.write_bytes(contents)
-        avatar_url = str(request.base_url) + f"static/avatars/{filename}"
+        base = (settings.public_base_url or str(request.base_url)).rstrip("/")
+        avatar_url = f"{base}/static/avatars/{filename}"
         player.avatar_url = avatar_url
     else:
         try:

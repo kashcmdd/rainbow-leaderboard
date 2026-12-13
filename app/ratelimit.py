@@ -17,7 +17,16 @@ def _client_key(request: Request) -> str:
     user = request.session.get("user") if "session" in request.scope else None
     if user and user.get("id"):
         return f"user:{user['id']}"
-    return f"ip:{request.client.host if request.client else 'unknown'}"
+    host = request.client.host if request.client else "unknown"
+    # Behind `tailscale serve` every request arrives from the proxy, so the
+    # socket address is the same for everyone. The proxy appends the real peer
+    # to X-Forwarded-For; the last hop is the one it added.
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        hops = [h.strip() for h in forwarded.split(",") if h.strip()]
+        if hops:
+            host = hops[-1]
+    return f"ip:{host}"
 
 
 def rate_limit(limit: int, window_seconds: float):
