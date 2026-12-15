@@ -1,5 +1,6 @@
 {
   "name": "rainbow-leaderboard",
+  "description": "Tailwind CSS build tooling for the Vantage Rainbow Six leaderboard.",
   "private": true,
   "scripts": {
     "tw:build": "tailwindcss -i ./app/static/css/input.css -o ./app/static/css/tailwind.min.css --minify",

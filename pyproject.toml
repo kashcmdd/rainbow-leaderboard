@@ -1,3 +1,9 @@
+[project]
+name = "rainbow-leaderboard"
+version = "0.1.0"
+description = "Self-hosted competitive ladder for Rainbow Six communities."
+requires-python = ">=3.12"
+
 [tool.ruff]
 line-length = 120
 target-version = "py312"
