@@ -27,7 +27,7 @@ templates.env.globals["public_base_url"] = settings.public_base_url
 templates.env.globals["dev_login_enabled"] = bool(settings.dev_login_discord_id)
 templates.env.globals["dev_login_username"] = settings.dev_login_username
 
-DISCORD_AUTH_URL = "https://discord.com/api/oauth2/authorize"
+DISCORD_AUTH_URL = "https://discord.com/oauth2/authorize"
 DISCORD_TOKEN_URL = "https://discord.com/api/oauth2/token"
 DISCORD_API_BASE = "https://discord.com/api/v10"
 

@@ -578,7 +578,7 @@ class TestDeploymentDetails:
         assert "Sign in with Discord" in page.text
         redirect = await anon_client.get("/auth/discord")
         assert redirect.status_code == 302
-        assert "discord.com/api/oauth2/authorize" in redirect.headers["location"]
+        assert redirect.headers["location"].startswith("https://discord.com/oauth2/authorize?")
 
     async def test_season_standings_skip_players_who_never_played(self, client, admin_headers, admin_allowlist):
         await _player(client, admin_headers, "sea-a")
