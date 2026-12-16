@@ -29,9 +29,11 @@
   </div>
 </div>
 
-<div class="sticky z-30 mb-4 flex seg" id="adminTabs" style="top:57px;background:var(--bg)" role="tablist" aria-label="Admin sections">
+<div class="sticky z-30 mb-4 flex seg" id="adminTabs" style="top:57px;background:var(--bg);overflow-x:auto" role="tablist" aria-label="Admin sections">
   <button class="seg-item is-active" type="button" data-admin-tab="overview">Overview</button>
+  <button class="seg-item" type="button" data-admin-tab="pending">Pending<span id="pendingTabCount"></span></button>
   <button class="seg-item" type="button" data-admin-tab="players">Players</button>
+  <button class="seg-item" type="button" data-admin-tab="matches">Matches</button>
   <button class="seg-item" type="button" data-admin-tab="tournaments">Tourneys</button>
   <button class="seg-item" type="button" data-admin-tab="seasons">Seasons</button>
   <button class="seg-item" type="button" data-admin-tab="logs">Logs</button>
@@ -214,8 +216,8 @@ async function loadAdmin() {
   try { const sr = await fetch('/api/admin/stats'); if (sr.ok) stats = await sr.json(); } catch {}
   ownerIds = stats.owner_ids || [];
 
-  let matches = [];
-  try { const mr = await fetch('/api/admin/matches?limit=30'); if (mr.ok) matches = await mr.json(); } catch {}
+  let openMatches = [];
+  try { const mr = await fetch('/api/admin/matches?status=open&limit=100'); if (mr.ok) openMatches = await mr.json(); } catch {}
 
   let auditLog = [];
   try { const ar = await fetch('/api/admin/audit-log?limit=100'); if (ar.ok) auditLog = await ar.json(); } catch {}
@@ -241,7 +243,10 @@ async function loadAdmin() {
   renderAddPlayer();
   renderPlayerTable();
   renderAuditLog(auditLog);
-  renderMatches(matches);
+  renderPending(openMatches);
+  renderMatchesSection();
+  loadAdminMatches();
+  loadAdminSeasons();
   wireGlobal();
   setupAdminTabs();
 }
@@ -359,6 +364,7 @@ function renderManagement() {
       <button id="startSeasonBtn" class="btn text-xs" style="border-color:var(--win);color:var(--win);">Start Season</button>
       <button id="closeSeasonBtn" class="btn text-xs" style="border-color:var(--warn);color:var(--warn);">Close Season</button>
     </div>
+    <div id="seasonList" class="mt-4 space-y-1.5"></div>
   </div>`);
 }
 
@@ -366,7 +372,7 @@ function renderAddPlayer() {
   $('adminContent').insertAdjacentHTML('beforeend', `<div class="card p-5 mb-5 animate-slide-up" id="addPlayerSection"><h2 class="text-sm font-bold text-ink mb-1">Add Player</h2><p class="text-[10px] text-ink3 uppercase tracking-widest mb-4">Create a new player account</p>
     <div class="flex gap-2"><input id="addPlayerInput" class="flex-1 bg-transparent border border-line rounded-lg px-4 py-3 text-sm text-ink placeholder-gray-600" placeholder="Username..."><button id="addPlayerBtn" class="btn btn-pink text-xs">Add</button></div>
   </div>`);
-  $('adminContent').insertAdjacentHTML('beforeend', `<div class="card p-5 mb-5 animate-slide-up" id="bulkImportSection"><h2 class="text-sm font-bold text-ink mb-1">Bulk Import</h2><p class="text-[10px] text-ink3 uppercase tracking-widest mb-4">Upload a .csv file with usernames (one per line)</p>
+  $('adminContent').insertAdjacentHTML('beforeend', `<div class="card p-5 mb-5 animate-slide-up" id="bulkImportSection"><h2 class="text-sm font-bold text-ink mb-1">Bulk Import</h2><p class="text-[10px] text-ink3 uppercase tracking-widest mb-4">Upload a .csv with a username column, optionally elo/rating and discord_id too</p>
     <div class="flex gap-2 items-center"><input id="importFileInput" type="file" accept=".csv" class="w-full text-sm text-ink2 file:mr-3 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-signal file:text-ink hover:file:bg-signal"><button id="importBtn" class="btn btn-pink text-xs">Import</button></div>
     <div id="importResults" class="mt-3 text-xs hidden"></div>
   </div>`);
@@ -460,6 +466,7 @@ function renderPlayerTable() {
       <td class="py-2.5 px-2 text-center hidden lg:table-cell">${isOwner ? `<span class="badge badge-warn">Owner</span>` : `<button class="admin-toggle text-xs font-bold px-2 py-1.5 rounded-lg transition-all" data-id="${p.id}" style="background:${p.is_admin?'color-mix(in srgb, var(--signal) 15%, transparent)':'transparent'};color:${p.is_admin?'var(--signal)':'var(--ink-3)'};border:1px solid ${p.is_admin?'var(--signal-line)':'var(--line)'};">${p.is_admin?'Admin':'User'}</button>`}</td>
       <td class="py-2.5 px-2 text-right"><div class="flex items-center justify-end gap-1">
         <button class="ban-btn text-[10px] font-bold px-3 py-2 rounded-lg transition-all" style="background:${banned?'color-mix(in srgb, var(--win) 10%, transparent)':'color-mix(in srgb, var(--loss) 10%, transparent)'};color:${banned?'var(--win)':'var(--loss)'};border:none;" data-id="${p.id}">${banned?'Unban':'Ban'}</button>
+        <button class="merge-btn text-[10px] font-bold px-2 py-1.5 rounded-lg transition-all" style="background:transparent;color:var(--ink-3);border:1px solid var(--line);" data-id="${p.id}" data-name="${esc(p.username)}">Merge</button>
         <button class="delete-btn text-[10px] font-bold w-14 py-1.5 rounded-lg transition-all" style="background:var(--loss);color:#fff;border:none;" data-id="${p.id}">Delete</button>
       </div></td>
     </tr>`;
@@ -492,6 +499,7 @@ function renderPlayerTable() {
         <button class="elo-adjust btn btn-sm" data-id="${p.id}" data-name="${esc(p.username)}" data-elo="${r.elo}">± ELO</button>
         <button class="ban-btn btn btn-sm" data-id="${p.id}">${banned?'Unban':'Ban'}</button>
         ${isOwner ? '<span class="badge badge-warn">Owner</span>' : `<button class="admin-toggle btn btn-sm" data-id="${p.id}">${p.is_admin?'Admin':'User'}</button>`}
+        <button class="merge-btn btn btn-sm" data-id="${p.id}" data-name="${esc(p.username)}">Merge</button>
         <button class="delete-btn btn btn-sm btn-danger" data-id="${p.id}">Delete</button>
       </div>
     </div>`;
@@ -531,30 +539,187 @@ function renderPlayerTable() {
   wireProfileClicks();
 }
 
-function renderMatches(matches) {
-  let html = `<div class="card p-5 mt-5 animate-slide-up" id="matchesSection"><h2 class="text-sm font-bold text-ink mb-1">Recent Matches</h2><p class="text-[10px] text-ink3 uppercase tracking-widest mb-4">Last 30 matches</p>
-    <div class="overflow-x-auto"><table class="w-full"><thead><tr class="text-[10px] font-semibold text-ink3 uppercase tracking-widest" style="border-bottom:1px solid var(--line);">
-      <th class="py-3 px-3 text-left">Format</th><th class="py-3 px-3 text-left">Team A</th><th class="py-3 px-3 text-left">Score</th><th class="py-3 px-3 text-left">Team B</th><th class="py-3 px-3 text-left">Winner</th><th class="py-3 px-3 text-left hidden md:table-cell">Date</th><th class="py-3 px-3 text-right"></th>
-    </tr></thead><tbody>`;
+function statusChip(status) {
+  const tone = status === 'confirmed' ? ['var(--win)', 'color-mix(in srgb, var(--win) 10%, transparent)']
+    : status === 'pending' ? ['var(--warn)', 'color-mix(in srgb, var(--warn) 10%, transparent)']
+    : status === 'disputed' ? ['var(--loss)', 'color-mix(in srgb, var(--loss) 10%, transparent)']
+    : ['var(--ink-3)', 'transparent'];
+  return `<span class="badge" style="color:${tone[0]};border-color:${tone[0]};background:${tone[1]}">${esc(status)}</span>`;
+}
+
+function renderPending(open) {
+  const tabCount = $('pendingTabCount');
+  if (tabCount) tabCount.textContent = open.length ? ` (${open.length})` : '';
+  let html = `<div class="card p-5 mb-5 animate-slide-up" id="pendingSection"><h2 class="text-sm font-bold text-ink mb-1">Awaiting review</h2><p class="text-[10px] text-ink3 uppercase tracking-widest mb-4">Pending and disputed results. Confirm applies the result and its ELO.</p>`;
+  if (!open.length) {
+    html += '<p class="py-6 text-center text-xs text-ink3">Nothing waiting — every reported result is settled.</p></div>';
+    $('adminContent').insertAdjacentHTML('beforeend', html);
+    return;
+  }
+  html += '<div class="space-y-2">';
+  for (const m of open) {
+    html += `<div class="flex flex-col gap-2 border p-3 sm:flex-row sm:items-center sm:justify-between" style="border-color:var(--line);">
+      <div class="min-w-0">
+        <div class="flex flex-wrap items-center gap-2">${statusChip(m.status)}<span class="text-[13px] font-semibold text-ink">${esc(m.team_a_name)} ${m.score_a}–${m.score_b} ${esc(m.team_b_name)}</span><span class="micro">${esc(m.format)}</span></div>
+        <div class="micro mt-1">Reported by ${esc(m.reported_by_name || 'Unknown')} · ${new Date(m.played_at).toLocaleString()}${m.dispute_reason ? ' · "' + esc(m.dispute_reason) + '"' : ''}</div>
+      </div>
+      <div class="flex shrink-0 flex-wrap items-center gap-1.5">
+        <a href="/match/${m.id}" class="btn btn-sm" target="_blank" rel="noopener">View</a>
+        <button type="button" class="btn btn-pink btn-sm pending-confirm" data-id="${m.id}">Confirm</button>
+        <button type="button" class="btn btn-sm pending-remove" style="color:var(--loss);border-color:color-mix(in srgb, var(--loss) 35%, transparent);" data-id="${m.id}">Remove</button>
+      </div>
+    </div>`;
+  }
+  html += '</div></div>';
+  $('adminContent').insertAdjacentHTML('beforeend', html);
+  document.querySelectorAll('#pendingSection .pending-confirm').forEach(btn => btn.addEventListener('click', async () => {
+    btn.disabled = true;
+    const r = await window.apiFetch('/api/matches/' + btn.dataset.id + '/confirm', {method: 'POST'});
+    if (r.ok) { toast('Match confirmed.', 'success'); location.reload(); }
+    else { btn.disabled = false; const e = await r.json().catch(() => ({})); toast(e.detail || 'Failed.', 'error'); }
+  }));
+  document.querySelectorAll('#pendingSection .pending-remove').forEach(btn => btn.addEventListener('click', async () => {
+    await showModal('Remove Match', 'Delete this unconfirmed match permanently?', true);
+    const r = await window.apiFetch('/api/admin/matches/' + btn.dataset.id, {method: 'DELETE'});
+    if (r.ok) { toast('Match removed.', 'success'); location.reload(); }
+    else { const e = await r.json().catch(() => ({})); toast(e.detail || 'Failed.', 'error'); }
+  }));
+}
+
+function renderMatchesSection() {
+  const playerOpts = allPlayers.map(p => `<option value="${p.id}">${esc(p.username)}</option>`).join('');
+  $('adminContent').insertAdjacentHTML('beforeend', `<div class="card p-5 mb-5 animate-slide-up" id="matchesSection">
+    <h2 class="text-sm font-bold text-ink mb-1">Matches</h2>
+    <p class="text-[10px] text-ink3 uppercase tracking-widest mb-4">Filter results, confirm pending games, edit scores or remove a match</p>
+    <div class="mb-4 flex flex-wrap items-end gap-2">
+      <label class="flex flex-col gap-1"><span class="micro">Status</span>
+        <select id="matchStatusFilter" class="field !w-auto text-xs">
+          <option value="">All (no scheduled)</option>
+          <option value="open">Pending + disputed</option>
+          <option value="pending">Pending</option>
+          <option value="disputed">Disputed</option>
+          <option value="confirmed">Confirmed</option>
+          <option value="scheduled">Scheduled</option>
+        </select></label>
+      <label class="flex flex-col gap-1"><span class="micro">Player</span>
+        <select id="matchPlayerFilter" class="field !w-auto text-xs"><option value="">All players</option>${playerOpts}</select></label>
+      <label class="flex flex-col gap-1"><span class="micro">From</span><input type="date" id="matchDateFrom" class="field !w-auto text-xs"></label>
+      <label class="flex flex-col gap-1"><span class="micro">To</span><input type="date" id="matchDateTo" class="field !w-auto text-xs"></label>
+      <button id="matchFilterApply" type="button" class="btn btn-pink btn-sm">Apply</button>
+    </div>
+    <div id="matchesTableWrap"></div>
+  </div>`);
+  const apply = () => loadAdminMatches();
+  $('matchStatusFilter').addEventListener('change', apply);
+  $('matchPlayerFilter').addEventListener('change', apply);
+  $('matchFilterApply').addEventListener('click', apply);
+}
+
+async function loadAdminMatches() {
+  const wrap = $('matchesTableWrap');
+  if (!wrap) return;
+  const params = new URLSearchParams({limit: '200'});
+  const status = $('matchStatusFilter')?.value || '';
+  if (status) params.set('status', status);
+  const pid = $('matchPlayerFilter')?.value || '';
+  if (pid) params.set('player_id', pid);
+  const df = $('matchDateFrom')?.value || '';
+  if (df) params.set('date_from', df);
+  const dt = $('matchDateTo')?.value || '';
+  if (dt) params.set('date_to', dt);
+  let matches = [];
+  try { const r = await fetch('/api/admin/matches?' + params.toString()); if (r.ok) matches = await r.json(); } catch {}
+  if (!matches.length) {
+    wrap.innerHTML = '<p class="py-8 text-center text-xs text-ink3">No matches for these filters.</p>';
+    return;
+  }
+  let html = '<div class="overflow-x-auto"><table class="w-full"><thead><tr class="text-[10px] font-semibold text-ink3 uppercase tracking-widest" style="border-bottom:1px solid var(--line);">' +
+    '<th class="py-3 px-3 text-left">Status</th><th class="py-3 px-3 text-left">Format</th><th class="py-3 px-3 text-left">Team A</th><th class="py-3 px-3 text-left">Score</th><th class="py-3 px-3 text-left">Team B</th><th class="py-3 px-3 text-left hidden md:table-cell">Reported by</th><th class="py-3 px-3 text-left hidden lg:table-cell">Date</th><th class="py-3 px-3 text-right"></th></tr></thead><tbody>';
   for (const m of matches) {
+    const decided = m.status === 'confirmed' && m.winner_name;
+    const actions = [`<a href="/match/${m.id}" class="btn btn-sm" target="_blank" rel="noopener">View</a>`];
+    if (m.status === 'pending' || m.status === 'disputed') {
+      actions.push(`<button type="button" class="btn btn-pink btn-sm m-confirm" data-id="${m.id}">Confirm</button>`);
+    }
+    if (m.status === 'pending') {
+      actions.push(`<button type="button" class="btn btn-sm m-dispute" data-id="${m.id}">Dispute</button>`);
+    }
+    if (m.status === 'confirmed' || m.status === 'pending') {
+      actions.push(`<button type="button" class="match-edit btn btn-sm" data-id="${m.id}" data-score-a="${m.score_a}" data-score-b="${m.score_b}" data-winner="${m.winner_name === m.team_a_name ? 'a' : 'b'}" data-teama="${esc(m.team_a_name)}" data-teamb="${esc(m.team_b_name)}">Edit</button>`);
+    }
+    actions.push(`<button type="button" class="m-delete btn btn-sm" style="color:var(--loss);border-color:color-mix(in srgb, var(--loss) 35%, transparent);" data-id="${m.id}">Remove</button>`);
     html += `<tr style="border-bottom:1px solid var(--line);">
-      <td class="py-2.5 px-3 text-[10px] font-bold text-ink3">${m.format}</td>
+      <td class="py-2.5 px-3">${statusChip(m.status)}</td>
+      <td class="py-2.5 px-3 text-[10px] font-bold text-ink3">${esc(m.format)}</td>
       <td class="py-2.5 px-3 text-sm text-ink">${esc(m.team_a_name)}</td>
-      <td class="py-2.5 px-3 text-sm font-bold" style="color:${m.winner_name===m.team_a_name?'var(--win)':'var(--loss)'}">${m.score_a} : ${m.score_b}</td>
+      <td class="py-2.5 px-3 text-sm font-bold" style="color:${decided ? (m.winner_name === m.team_a_name ? 'var(--win)' : 'var(--loss)') : 'var(--ink-2)'}">${m.score_a} : ${m.score_b}</td>
       <td class="py-2.5 px-3 text-sm text-ink">${esc(m.team_b_name)}</td>
-      <td class="py-2.5 px-3 text-[10px] font-semibold" style="color:${m.winner_name==='Draw'?'var(--ink-3)':'var(--win)'}">${m.winner_name||'—'}</td>
-      <td class="py-2.5 px-3 text-xs text-ink3 hidden md:table-cell">${new Date(m.played_at).toLocaleDateString()}</td>
-      <td class="py-2.5 px-3 text-right"><div class="flex gap-1 justify-end"><button class="match-edit text-xs font-bold px-3 py-2 rounded-lg transition-all" style="background:var(--signal-soft);color:var(--signal);border:none;" data-id="${m.id}" data-score-a="${m.score_a}" data-score-b="${m.score_b}" data-winner="${m.winner_name===m.team_a_name?'a':'b'}" data-teama="${window.esc(m.team_a_name)}" data-teamb="${window.esc(m.team_b_name)}">Edit</button><button class="match-delete text-xs font-bold px-3 py-2 rounded-lg transition-all" style="background:var(--loss);color:#fff;border:none;" data-id="${m.id}">Remove</button></div></td>
+      <td class="py-2.5 px-3 text-xs text-ink3 hidden md:table-cell">${esc(m.reported_by_name || '—')}</td>
+      <td class="py-2.5 px-3 text-xs text-ink3 hidden lg:table-cell">${new Date(m.played_at).toLocaleDateString()}</td>
+      <td class="py-2.5 px-3 text-right"><div class="flex flex-wrap justify-end gap-1">${actions.join('')}</div></td>
     </tr>`;
   }
-  html += '</tbody></table></div></div>';
-  $('adminContent').insertAdjacentHTML('beforeend', html);
-  document.querySelectorAll('.match-delete').forEach(btn => btn.addEventListener('click', async () => {
-    await showModal('Delete Match','Remove this match permanently?',true);
-    const r = await window.apiFetch('/api/admin/matches/'+btn.dataset.id,{method:'DELETE'});
-    if (r.ok) { toast('Match deleted.','success'); location.reload(); } else toast('Failed.','error');
+  html += '</tbody></table></div>';
+  wrap.innerHTML = html;
+
+  wrap.querySelectorAll('.m-confirm').forEach(btn => btn.addEventListener('click', async () => {
+    btn.disabled = true;
+    const r = await window.apiFetch('/api/matches/' + btn.dataset.id + '/confirm', {method: 'POST'});
+    if (r.ok) { toast('Match confirmed.', 'success'); location.reload(); }
+    else { btn.disabled = false; const e = await r.json().catch(() => ({})); toast(e.detail || 'Failed.', 'error'); }
+  }));
+  wrap.querySelectorAll('.m-dispute').forEach(btn => btn.addEventListener('click', async () => {
+    const reason = await showTextPrompt('Reason for disputing this result');
+    if (reason === null) return;
+    const r = await window.apiFetch('/api/matches/' + btn.dataset.id + '/dispute', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({reason})});
+    if (r.ok) { toast('Match marked disputed.', 'success'); location.reload(); }
+    else { const e = await r.json().catch(() => ({})); toast(e.detail || 'Failed.', 'error'); }
+  }));
+  wrap.querySelectorAll('.m-delete').forEach(btn => btn.addEventListener('click', async () => {
+    await showModal('Delete Match', 'Remove this match permanently?', true);
+    const r = await window.apiFetch('/api/admin/matches/' + btn.dataset.id, {method: 'DELETE'});
+    if (r.ok) { toast('Match deleted.', 'success'); location.reload(); }
+    else { const e = await r.json().catch(() => ({})); toast(e.detail || 'Failed.', 'error'); }
   }));
   wireMatchEdit();
+}
+
+async function loadAdminSeasons() {
+  const wrap = $('seasonList');
+  if (!wrap) return;
+  let seasons = [];
+  try { const r = await fetch('/api/admin/seasons'); if (r.ok) seasons = await r.json(); } catch {}
+  if (!seasons.length) { wrap.innerHTML = '<p class="micro">No seasons yet. Start one above.</p>'; return; }
+  wrap.innerHTML = seasons.map(s => `<div class="border" style="border-color:var(--line)" data-season="${s.id}">
+    <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+      <div class="flex min-w-0 items-center gap-2">
+        <span class="truncate text-[13px] font-semibold text-ink">${esc(s.name)}</span>
+        <span class="badge ${s.status === 'active' ? 'badge-active' : 'badge-completed'}">${esc(s.status)}</span>
+        <span class="micro">${s.player_count} player${s.player_count === 1 ? '' : 's'}</span>
+      </div>
+      <div class="flex items-center gap-2">
+        <span class="micro hidden sm:inline">${new Date(s.start_date).toLocaleDateString()}${s.end_date ? ' → ' + new Date(s.end_date).toLocaleDateString() : ''}</span>
+        <button type="button" class="btn btn-sm season-standings-btn" data-id="${s.id}">Standings</button>
+      </div>
+    </div>
+    <div class="season-standings hidden px-3 pb-3"></div>
+  </div>`).join('');
+  wrap.querySelectorAll('.season-standings-btn').forEach(btn => btn.addEventListener('click', async () => {
+    const card = btn.closest('[data-season]');
+    const box = card.querySelector('.season-standings');
+    if (!box.classList.contains('hidden')) { box.classList.add('hidden'); return; }
+    box.classList.remove('hidden');
+    box.innerHTML = '<p class="micro">Loading…</p>';
+    try {
+      const r = await fetch('/api/admin/seasons/' + btn.dataset.id);
+      if (!r.ok) throw new Error();
+      const d = await r.json();
+      if (!d.standings.length) { box.innerHTML = '<p class="micro">No standings were archived for this season.</p>'; return; }
+      box.innerHTML = '<div class="overflow-x-auto"><table class="w-full"><thead><tr class="text-[10px] font-semibold text-ink3 uppercase tracking-widest" style="border-bottom:1px solid var(--line);"><th class="py-2 px-2 text-left">#</th><th class="py-2 px-2 text-left">Player</th><th class="py-2 px-2 text-left">Rank</th><th class="py-2 px-2 text-right">ELO</th><th class="py-2 px-2 text-right">W</th><th class="py-2 px-2 text-right">L</th></tr></thead><tbody>' +
+        d.standings.map(s => `<tr style="border-bottom:1px solid var(--line);"><td class="py-1.5 px-2 num text-[11px] text-ink3">${s.position ?? '—'}</td><td class="py-1.5 px-2 text-xs text-ink">${esc(s.player_name)}</td><td class="py-1.5 px-2"><span class="rank-chip" style="--rank-color:${s.rank_color}">${esc(s.rank_title)}</span></td><td class="py-1.5 px-2 text-right num text-xs">${s.elo}</td><td class="py-1.5 px-2 text-right num text-xs">${s.wins}</td><td class="py-1.5 px-2 text-right num text-xs">${s.losses}</td></tr>`).join('') +
+        '</tbody></table></div>';
+    } catch (e) { box.innerHTML = '<p class="micro" style="color:var(--loss)">Could not load standings.</p>'; }
+  }));
 }
 
 function wireMatchEdit() {
@@ -788,6 +953,19 @@ function wirePlayerTable() {
     const r = await window.apiFetch(`/api/admin/players/${id}/toggle-admin`, {method:'POST'});
     if (r.ok) { const d = await r.json(); toast(`${d.username} is now ${d.is_admin?'Admin':'User'}`, 'success'); location.reload(); } else { const e = await r.json(); toast(e.detail||'Failed.','error'); }
   }));
+  document.querySelectorAll('.merge-btn').forEach(btn => btn.addEventListener('click', async () => {
+    const sourceId = btn.dataset.id;
+    const sourceName = btn.dataset.name || 'this player';
+    const answer = await showTextPrompt(`Merge "${sourceName}" into which player? Enter the username to keep`);
+    if (!answer) return;
+    const target = allPlayers.find(p => p.username.toLowerCase() === answer.trim().toLowerCase());
+    if (!target) { toast('No player with that username.', 'error'); return; }
+    if (target.id === sourceId) { toast('Pick a different player.', 'error'); return; }
+    await showModal('Merge Players', `Move "${sourceName}"'s ratings, teams and records onto "${target.username}" and delete "${sourceName}"?`, true);
+    const r = await window.apiFetch(`/api/admin/players/${target.id}/merge`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({source_id: sourceId})});
+    if (r.ok) { toast(`Merged into ${target.username}.`, 'success'); location.reload(); }
+    else { const e = await r.json().catch(() => ({})); toast(e.detail || 'Failed.', 'error'); }
+  }));
 }
 
 function wireSort() {
@@ -1001,7 +1179,9 @@ function refreshTable() {
 function setupAdminTabs() {
   const groups = {
     overview: ['statsRow', 'distSection', 'mgmtSection', 'integritySection'],
-    players: ['addPlayerSection', 'bulkImportSection', 'playerTableCard', 'matchesSection'],
+    pending: ['pendingSection'],
+    players: ['addPlayerSection', 'bulkImportSection', 'playerTableCard'],
+    matches: ['matchesSection'],
     tournaments: ['tournamentSection'],
     seasons: ['seasonSection'],
     logs: ['auditSection'],

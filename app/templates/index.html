@@ -29,6 +29,16 @@
     </div>
 </section>
 
+{% if request.session.get("user") %}
+<section id="pendingCard" class="panel mt-6 hidden" aria-live="polite" aria-label="Matches awaiting your confirmation">
+    <div class="section-head mx-4 mt-4 mb-0">
+        <h2 class="section-title">Awaiting your confirmation</h2>
+        <span class="micro" id="pendingCount"></span>
+    </div>
+    <div id="pendingList"></div>
+</section>
+{% endif %}
+
 <section class="pt-6" aria-label="Activity feed">
     <div class="mb-1 flex items-end justify-between gap-3 border-b pb-3" style="border-color:var(--line)">
         <h2 class="section-title">Activity</h2>
@@ -89,6 +99,40 @@ async function loadStats() {
         }
     }
 }
+async function loadPending() {
+    const card = document.getElementById('pendingCard');
+    if (!card) return;
+    try {
+        const res = await fetch('/api/matches/pending');
+        if (!res.ok) return;
+        const data = await res.json();
+        const list = document.getElementById('pendingList');
+        if (!data.matches.length) { card.classList.add('hidden'); return; }
+        card.classList.remove('hidden');
+        document.getElementById('pendingCount').textContent = data.matches.length + ' waiting';
+        list.innerHTML = data.matches.map(m => `<div class="flex flex-wrap items-center justify-between gap-3 border-t px-4 py-3" style="border-color:var(--line)">
+            <div class="min-w-0">
+                <a href="/match/${window.esc(m.id)}" class="block truncate text-[13px] font-semibold text-ink transition-colors hover:text-signal">${window.esc(m.team_a_name)} ${m.score_a}–${m.score_b} ${window.esc(m.team_b_name)}</a>
+                <div class="micro mt-0.5">${window.esc(m.format)} · reported by ${window.esc(m.reported_by_name || 'Unknown')}</div>
+            </div>
+            <div class="flex shrink-0 items-center gap-2">
+                <a href="/match/${window.esc(m.id)}" class="btn btn-sm">Review</a>
+                <button type="button" class="confirm-pending btn btn-pink btn-sm" data-id="${window.esc(m.id)}">Confirm</button>
+            </div>
+        </div>`).join('');
+        list.querySelectorAll('.confirm-pending').forEach(btn => btn.addEventListener('click', async () => {
+            btn.disabled = true;
+            const r = await window.apiFetch('/api/matches/' + btn.dataset.id + '/confirm', {method: 'POST'});
+            if (r.ok) { loadPending(); loadStats(); }
+            else {
+                btn.disabled = false;
+                const e = await r.json().catch(() => ({}));
+                alert(e.detail || 'Could not confirm this match.');
+            }
+        }));
+    } catch (e) { /* leave hidden */ }
+}
 loadStats();
+loadPending();
 </script>
 {% endblock %}

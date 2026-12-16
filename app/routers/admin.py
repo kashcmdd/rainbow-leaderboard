@@ -16,9 +16,16 @@ from app.config import settings
 from app.csrf import csrf_protect
 from app.database import get_db
 from app.deps import player_for_discord_id, require_admin
+from app.merge import merge_players
 from app.models import AuditLog, Match, Player, Rating, RatingHistory, Season, SeasonSnapshot, Team, TeamMember
 from app.ranks import RANKS, recalculate_top_positions
-from app.routers.matches import _apply_result, _validate_scores, reverse_match_result
+from app.routers.matches import (
+    _apply_result,
+    _day_end,
+    _day_start,
+    _validate_scores,
+    reverse_match_result,
+)
 from app.schemas_admin import MatchUpdate, NotesUpdate
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
@@ -194,8 +201,16 @@ async def integrity_report(db: AsyncSession = Depends(get_db), _: dict = Depends
     return {"repeat_pairings": repeats, "lopsided": lopsided, "reporter_volume": volume, "window_days": 7}
 
 @router.get("/matches")
-async def get_recent_matches(limit: int = Query(50, ge=1, le=200), db: AsyncSession = Depends(get_db), _: dict = Depends(require_admin)):
-    result = await db.execute(
+async def get_recent_matches(
+    limit: int = Query(50, ge=1, le=200),
+    status: str | None = Query(None, description="confirmed, pending, disputed, scheduled, or 'open'"),
+    player_id: uuid.UUID | None = Query(None),
+    date_from: str | None = Query(None),
+    date_to: str | None = Query(None),
+    db: AsyncSession = Depends(get_db),
+    _: dict = Depends(require_admin),
+):
+    q = (
         select(Match)
         .options(
             selectinload(Match.team_a).selectinload(Team.members).selectinload(TeamMember.player),
@@ -204,13 +219,30 @@ async def get_recent_matches(limit: int = Query(50, ge=1, le=200), db: AsyncSess
         .order_by(Match.played_at.desc())
         .limit(limit)
     )
-    matches = result.scalars().all()
+    if status:
+        if status == "open":
+            q = q.where(Match.status.in_(("pending", "disputed")))
+        elif status in ("confirmed", "pending", "disputed", "scheduled"):
+            q = q.where(Match.status == status)
+        else:
+            raise HTTPException(status_code=400, detail="Unknown status filter")
+    else:
+        q = q.where(Match.status != "scheduled")
+    if player_id:
+        team_ids = select(TeamMember.team_id).where(TeamMember.player_id == player_id)
+        q = q.where(or_(Match.team_a_id.in_(team_ids), Match.team_b_id.in_(team_ids)))
+    if date_from:
+        q = q.where(Match.played_at >= _day_start(date_from))
+    if date_to:
+        q = q.where(Match.played_at <= _day_end(date_to))
+
+    matches = (await db.execute(q)).scalars().all()
     out = []
     for m in matches:
         def team_name(team):
             if team.name and team.name.upper() != "TBD":
                 return team.name
-            return " + ".join(mem.player.username for mem in team.members)
+            return " + ".join(mem.player.username for mem in team.members if mem.player) or "TBD"
         a_name = team_name(m.team_a)
         b_name = team_name(m.team_b)
         w_name = a_name if m.winner_team_id == m.team_a_id else b_name if m.winner_team_id else None
@@ -222,9 +254,41 @@ async def get_recent_matches(limit: int = Query(50, ge=1, le=200), db: AsyncSess
             "team_a_name": a_name,
             "team_b_name": b_name,
             "winner_name": w_name,
+            "status": m.status,
+            "reported_by_name": m.reported_by_name,
+            "confirmed_by": m.confirmed_by,
+            "dispute_reason": m.dispute_reason,
+            "tournament_id": str(m.tournament_id) if m.tournament_id else None,
             "played_at": m.played_at.isoformat(),
         })
     return out
+
+
+@router.post("/players/{player_id}/merge")
+async def admin_merge_players(player_id: uuid.UUID, body: dict, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect)):
+    target = await db.get(Player, player_id)
+    if not target:
+        raise HTTPException(status_code=404, detail="Player not found")
+    try:
+        source_id = uuid.UUID(str(body.get("source_id")))
+    except (ValueError, TypeError):
+        raise HTTPException(status_code=400, detail="source_id is required") from None
+    if source_id == player_id:
+        raise HTTPException(status_code=400, detail="Cannot merge a player into themselves")
+    source = await db.get(Player, source_id)
+    if not source:
+        raise HTTPException(status_code=404, detail="Source player not found")
+
+    source_name = source.username
+    await merge_players(db, target, source)
+    await _log_audit(
+        db, admin_user, "merge_players", target_id=player_id, target_name=target.username,
+        details=f"absorbed {source_name} ({source_id})",
+    )
+    await db.commit()
+    await recalculate_top_positions(db)
+    await db.commit()
+    return {"status": "ok", "id": str(target.id), "username": target.username}
 
 
 @router.delete("/matches/{match_id}")
@@ -631,19 +695,37 @@ async def admin_import_players(file: UploadFile = File(...), db: AsyncSession = 
         raise HTTPException(status_code=400, detail="Only .csv files accepted")
     contents = await file.read()
     text = contents.decode("utf-8-sig")
-    reader = csv.reader(io.StringIO(text))
-    rows = list(reader)
-    # A header row ("username") is not a player.
-    if rows and rows[0] and rows[0][0].strip().lower() in ("username", "name", "player"):
+    rows = list(csv.reader(io.StringIO(text)))
+
+    # Header (optional): username/name/player, elo/rating, discord_id/discord.
+    # Without a header the columns are positional: username[, elo[, discord_id]].
+    username_col, elo_col, discord_col = 0, None, None
+    header = [c.strip().lower() for c in rows[0]] if rows else []
+    aliases = {
+        "username": "username", "name": "username", "player": "username",
+        "elo": "elo", "rating": "elo",
+        "discord_id": "discord", "discord": "discord", "discord id": "discord",
+    }
+    mapped = {aliases[h]: i for i, h in enumerate(header) if h in aliases}
+    if "username" in mapped:
+        username_col = mapped["username"]
+        elo_col = mapped.get("elo")
+        discord_col = mapped.get("discord")
         rows = rows[1:]
+    elif rows and len(rows[0]) > 1:
+        elo_col = 1
+        if len(rows[0]) > 2:
+            discord_col = 2
+
     created = 0
     skipped = 0
     errors = []
     seen = set()
+    seen_discord = set()
     for row in rows:
-        if not row:
+        if not row or len(row) <= username_col:
             continue
-        username = row[0].strip()
+        username = row[username_col].strip()
         if not username:
             continue
         if len(username) > 64:
@@ -653,6 +735,35 @@ async def admin_import_players(file: UploadFile = File(...), db: AsyncSession = 
             skipped += 1
             continue
         seen.add(username.lower())
+
+        elo = settings.starting_elo
+        if elo_col is not None and len(row) > elo_col and row[elo_col].strip():
+            try:
+                elo = int(float(row[elo_col].strip()))
+            except ValueError:
+                errors.append(f"{username}: ELO '{row[elo_col].strip()}' is not a number")
+                continue
+            if not 0 <= elo <= 100000:
+                errors.append(f"{username}: ELO {elo} out of range")
+                continue
+
+        discord_id = None
+        if discord_col is not None and len(row) > discord_col and row[discord_col].strip():
+            discord_id = row[discord_col].strip()
+            if len(discord_id) > 32:
+                errors.append(f"{username}: Discord id is too long")
+                continue
+            if discord_id.lower() in seen_discord:
+                skipped += 1
+                continue
+            clash = (await db.execute(
+                select(Player.id).where(Player.discord_id == discord_id).limit(1)
+            )).scalars().first()
+            if clash:
+                errors.append(f"{username}: Discord id {discord_id} is already linked")
+                continue
+            seen_discord.add(discord_id.lower())
+
         existing = await db.execute(select(Player).where(Player.username == username))
         if existing.scalar_one_or_none():
             skipped += 1
@@ -660,7 +771,14 @@ async def admin_import_players(file: UploadFile = File(...), db: AsyncSession = 
         # A savepoint keeps one bad row from rolling back the whole file.
         try:
             async with db.begin_nested():
-                db.add(Player(username=username))
+                player = Player(username=username, discord_id=discord_id)
+                db.add(player)
+                await db.flush()
+                db.add(Rating(
+                    player_id=player.id, format="1v1", elo=elo,
+                    rd=settings.starting_rd, volatility=settings.starting_volatility,
+                    wins=0, losses=0, matches_played=0,
+                ))
                 await db.flush()
             created += 1
         except IntegrityError:

@@ -2,6 +2,8 @@
 {% block title %}Player — {{ site_name }}{% endblock %}
 {% block content %}
 
+<div id="profilePending" class="mb-4"></div>
+
 <div id="playerRoot">
     <div class="panel p-6">
         <div class="skeleton mb-4 h-8 w-56"></div>
@@ -393,7 +395,7 @@ function renderAvatar(p, rank, initial) {
     return '<div class="relative shrink-0 self-center md:self-auto" id="avatarWrap">' +
         '<div class="relative flex h-20 w-20 items-center justify-center overflow-hidden border sm:h-24 sm:w-24" style="border-color:var(--line-strong);background:var(--panel-2)">' +
         '<div id="avatarContent" class="flex h-full w-full items-center justify-center">' + avatarHtml + '</div></div>' +
-        (IS_ADMIN
+        ((IS_ADMIN || p.is_owner)
             ? '<button id="avatarPickerBtn" class="absolute right-1 top-1 flex h-7 w-7 items-center justify-center border transition-colors" style="background:color-mix(in srgb, var(--bg) 82%, transparent);border-color:var(--line-strong);color:var(--ink-2)" aria-label="Change avatar" title="Change avatar">' +
               '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg></button>' +
               '<div id="avatarPicker" class="panel absolute left-0 top-full z-30 mt-2 hidden w-52 p-2">' +
@@ -708,5 +710,30 @@ function animateBars() {
         setTimeout(animateBars, 30);
     })();
 })();
+
+async function loadProfilePending() {
+    const box = document.getElementById('profilePending');
+    if (!box) return;
+    try {
+        const res = await fetch('/api/matches/pending');
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!data.matches.length) return;
+        box.innerHTML = `<div class="panel" aria-label="Matches awaiting your confirmation">
+            <div class="section-head mx-4 mt-4 mb-0"><h2 class="section-title">Awaiting your confirmation</h2><span class="micro">${data.matches.length} waiting</span></div>
+            <div>${data.matches.map(m => `<div class="flex flex-wrap items-center justify-between gap-3 border-t px-4 py-3" style="border-color:var(--line)">
+                <a href="/match/${window.esc(m.id)}" class="min-w-0 truncate text-[13px] font-semibold text-ink transition-colors hover:text-signal">${window.esc(m.team_a_name)} ${m.score_a}–${m.score_b} ${window.esc(m.team_b_name)}</a>
+                <div class="flex shrink-0 items-center gap-2"><a href="/match/${window.esc(m.id)}" class="btn btn-sm">Review</a><button type="button" class="confirm-pending btn btn-pink btn-sm" data-id="${window.esc(m.id)}">Confirm</button></div>
+            </div>`).join('')}</div>
+        </div>`;
+        box.querySelectorAll('.confirm-pending').forEach(btn => btn.addEventListener('click', async () => {
+            btn.disabled = true;
+            const r = await window.apiFetch('/api/matches/' + btn.dataset.id + '/confirm', {method: 'POST'});
+            if (r.ok) { loadProfilePending(); }
+            else { btn.disabled = false; const e = await r.json().catch(() => ({})); alert(e.detail || 'Could not confirm this match.'); }
+        }));
+    } catch (e) { /* leave hidden */ }
+}
+loadProfilePending();
 </script>
 {% endblock %}

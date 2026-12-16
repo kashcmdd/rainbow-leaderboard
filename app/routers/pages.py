@@ -1,14 +1,18 @@
+import uuid
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.csrf import csrf_input
 from app.database import get_db
 from app.deps import player_for_discord_id
+from app.models import Player, Rating
+from app.ranks import get_rank
 
 router = APIRouter(tags=["pages"])
 templates = Jinja2Templates(directory=Path(__file__).parent.parent / "templates")
@@ -88,6 +92,39 @@ async def profile_page(request: Request, db: AsyncSession = Depends(get_db)):
         return RedirectResponse(url="/", status_code=302)
     return RedirectResponse(url=f"/player/{player.id}", status_code=302)
 
+@router.get("/claim", response_class=HTMLResponse)
+async def claim_page(request: Request, db: AsyncSession = Depends(get_db)):
+    session_user = request.session.get("user")
+    if not session_user:
+        return RedirectResponse(url="/auth/login", status_code=302)
+    candidate_id = request.session.get("claim_candidate")
+    if not candidate_id:
+        return RedirectResponse(url="/", status_code=302)
+    try:
+        candidate = await db.get(Player, uuid.UUID(str(candidate_id)))
+    except ValueError:
+        candidate = None
+    if candidate is None or candidate.discord_id:
+        request.session.pop("claim_candidate", None)
+        return RedirectResponse(url="/", status_code=302)
+    rating = (await db.execute(
+        select(Rating).where(Rating.player_id == candidate.id, Rating.format == "1v1")
+    )).scalar_one_or_none()
+    elo = rating.elo if rating else settings.starting_elo
+    rank_title, rank_color = get_rank(elo)
+    return templates.TemplateResponse(request, "claim.html", {
+        "candidate_name": candidate.username,
+        "candidate_id": str(candidate.id),
+        "elo": elo,
+        "wins": rating.wins if rating else 0,
+        "losses": rating.losses if rating else 0,
+        "matches": rating.matches_played if rating else 0,
+        "rank_title": rank_title,
+        "rank_color": rank_color,
+        "rank_icon": rank_title.lower().replace(" ", "_") + ".png",
+    })
+
+
 @router.get("/compare", response_class=HTMLResponse)
 async def compare_page(request: Request):
     return templates.TemplateResponse(request, "compare.html")
@@ -125,4 +162,6 @@ async def report_page(request: Request, db: AsyncSession = Depends(get_db)):
     player = await player_for_discord_id(db, did)
     if player and player.is_banned:
         return RedirectResponse(url="/", status_code=302)
-    return templates.TemplateResponse(request, "report_match.html")
+    return templates.TemplateResponse(request, "report_match.html", {
+        "is_admin": await _is_admin(request, db),
+    })

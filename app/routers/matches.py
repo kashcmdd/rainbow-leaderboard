@@ -6,7 +6,7 @@ from typing import Optional
 
 import httpx
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -380,11 +380,13 @@ async def report_match(
         raise HTTPException(status_code=400, detail="Match cannot be a draw")
 
     reporter_did = session_user["id"]
+    # Players pick from the existing roster; only admins may add new names.
+    allow_create = await user_is_admin(db, session_user)
     team_a_players = await _resolve_players(
-        db, [str(p) for p in body.team_a_player_ids], body.team_a_player_names,
+        db, [str(p) for p in body.team_a_player_ids], body.team_a_player_names, create=allow_create,
     )
     team_b_players = await _resolve_players(
-        db, [str(p) for p in body.team_b_player_ids], body.team_b_player_names,
+        db, [str(p) for p in body.team_b_player_ids], body.team_b_player_names, create=allow_create,
     )
     _validate_scores(body.score_a, body.score_b)
     _validate_teams(body.format, team_a_players, team_b_players)
@@ -818,6 +820,67 @@ async def list_matches(
             status=m.status,
         ))
     return out
+
+
+
+@router.get("/pending")
+async def pending_for_me(request: Request, db: AsyncSession = Depends(get_db)):
+    """Pending results the signed-in player is the one to confirm."""
+    session_user = request.session.get("user")
+    if not session_user:
+        return {"matches": []}
+    me = await player_for_discord_id(db, session_user["id"])
+    if not me:
+        return {"matches": []}
+    my_teams = (await db.execute(
+        select(TeamMember.team_id).where(TeamMember.player_id == me.id)
+    )).scalars().all()
+    if not my_teams:
+        return {"matches": []}
+
+    rows = (await db.execute(
+        select(Match)
+        .options(
+            selectinload(Match.team_a).selectinload(Team.members).selectinload(TeamMember.player),
+            selectinload(Match.team_b).selectinload(Team.members).selectinload(TeamMember.player),
+        )
+        .where(
+            Match.status == "pending",
+            or_(Match.team_a_id.in_(my_teams), Match.team_b_id.in_(my_teams)),
+        )
+        .order_by(Match.played_at.desc())
+    )).scalars().all()
+
+    def team_name(team):
+        if team.name and team.name.upper() != "TBD":
+            return team.name
+        return " + ".join(m.player.username for m in team.members if m.player) or "TBD"
+
+    out = []
+    for m in rows:
+        if m.reported_by == session_user["id"]:
+            continue
+        my_side = _side_of(m, str(me.id))
+        if my_side is None:
+            continue
+        reporter = await player_for_discord_id(db, m.reported_by) if m.reported_by else None
+        if reporter is not None:
+            reporter_side = _side_of(m, str(reporter.id))
+            if reporter_side is not None and reporter_side == my_side:
+                continue
+        a, b = team_name(m.team_a), team_name(m.team_b)
+        out.append({
+            "id": str(m.id),
+            "format": m.format,
+            "team_a_name": a,
+            "team_b_name": b,
+            "score_a": m.score_a,
+            "score_b": m.score_b,
+            "winner_name": a if m.winner_team_id == m.team_a_id else b,
+            "reported_by_name": m.reported_by_name,
+            "played_at": m.played_at.isoformat(),
+        })
+    return {"matches": out}
 
 
 @router.get("/{match_id}", response_model=MatchDetail)

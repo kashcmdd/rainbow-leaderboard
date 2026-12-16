@@ -8,7 +8,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse
 from fastapi.templating import Jinja2Templates
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -167,6 +167,7 @@ async def callback(request: Request, code: str, state: str = None, db: AsyncSess
             suffix = f"-{n}"
             name = candidate[: 64 - len(suffix)] + suffix
 
+    created = False
     if not player:
         username = await _unique_username(base)
         player = Player(username=username, discord_id=discord_id, avatar_url=avatar_url)
@@ -178,6 +179,7 @@ async def callback(request: Request, code: str, state: str = None, db: AsyncSess
                        wins=0, losses=0, matches_played=0)
             db.add(rating)
             await db.commit()
+            created = True
         except IntegrityError:
             # Another login won the race between the uniqueness check and insert.
             await db.rollback()
@@ -192,6 +194,7 @@ async def callback(request: Request, code: str, state: str = None, db: AsyncSess
                        rd=settings.starting_rd, volatility=settings.starting_volatility,
                        wins=0, losses=0, matches_played=0))
                 await db.commit()
+                created = True
     else:
         needs_update = False
         desired = await _unique_username(base, exclude_id=player.id)
@@ -215,6 +218,22 @@ async def callback(request: Request, code: str, state: str = None, db: AsyncSess
         "avatar": avatar_hash,
         "is_admin": is_admin,
     }
+
+    if created:
+        # A first sign-in whose name matches an unlinked player can offer to
+        # take over that existing record instead of starting from scratch.
+        candidate = (await db.execute(
+            select(Player).where(
+                func.lower(Player.username) == base.lower(),
+                Player.discord_id.is_(None),
+                Player.id != player.id,
+            ).order_by(Player.created_at.asc()).limit(1)
+        )).scalars().first()
+        if candidate is not None:
+            request.session["claim_candidate"] = str(candidate.id)
+            return RedirectResponse(url="/claim", status_code=302)
+    else:
+        request.session.pop("claim_candidate", None)
 
     return RedirectResponse(url="/", status_code=302)
 

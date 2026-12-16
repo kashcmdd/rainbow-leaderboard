@@ -10,7 +10,8 @@ from sqlalchemy.orm import selectinload
 from app.config import settings
 from app.csrf import csrf_protect
 from app.database import get_db
-from app.deps import require_admin, require_user, user_is_admin
+from app.deps import player_for_discord_id, require_admin, require_user, user_is_admin
+from app.merge import merge_players
 from app.models import Match, Player, Rating, RatingHistory, Season, SeasonSnapshot, Team, TeamMember
 from app.ranks import get_rank
 from app.schemas import AvatarSet, PlayerCreate, PlayerOut
@@ -241,8 +242,42 @@ async def get_player_h2h(player_id: uuid.UUID, db: AsyncSession = Depends(get_db
     return {"opponents": opponents[:12]}
 
 
+@router.post("/claim")
+async def claim_player(request: Request, db: AsyncSession = Depends(get_db), _: None = Depends(csrf_protect)):
+    """Link this Discord account to the matching unlinked player from sign-in."""
+    session_user = request.session.get("user")
+    if not session_user:
+        raise HTTPException(status_code=401, detail="Not logged in")
+    candidate_id = request.session.get("claim_candidate")
+    if not candidate_id:
+        raise HTTPException(status_code=400, detail="Nothing to claim")
+    try:
+        candidate = await db.get(Player, uuid.UUID(str(candidate_id)))
+    except ValueError:
+        candidate = None
+    if candidate is None or candidate.discord_id:
+        request.session.pop("claim_candidate", None)
+        raise HTTPException(status_code=400, detail="This player cannot be claimed")
+    current = await player_for_discord_id(db, session_user["id"])
+    if current is None:
+        raise HTTPException(status_code=404, detail="Player not found")
+
+    if current.id != candidate.id:
+        await merge_players(db, candidate, current)
+        await db.commit()
+    request.session["user"]["username"] = candidate.username
+    request.session.pop("claim_candidate", None)
+    return {"status": "claimed", "player_id": str(candidate.id), "username": candidate.username}
+
+
+@router.post("/claim/dismiss")
+async def dismiss_claim(request: Request):
+    request.session.pop("claim_candidate", None)
+    return {"status": "ok"}
+
+
 @router.get("/{player_id}")
-async def get_player(player_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
+async def get_player(player_id: uuid.UUID, request: Request, db: AsyncSession = Depends(get_db)):
     result = await db.execute(
         select(Player)
         .options(selectinload(Player.ratings))
@@ -282,11 +317,17 @@ async def get_player(player_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
         }
         for r in player.ratings
     ]
+    session_user = request.session.get("user")
+    is_owner = bool(
+        session_user and player.discord_id
+        and str(player.discord_id) == str(session_user.get("id"))
+    )
     return {
         "id": str(player.id),
         "username": player.username,
         "avatar_url": player.avatar_url,
         "discord_linked": bool(player.discord_id),
+        "is_owner": is_owner,
         "created_at": player.created_at.isoformat(),
         "ratings": ratings_list,
     }

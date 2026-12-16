@@ -764,3 +764,186 @@ class TestRankIcons:
         assert refs, "ratings page references no rank icons"
         missing = sorted(r for r in refs if not (icons / r).is_file())
         assert missing == [], missing
+
+
+async def _link(client, headers, player, discord):
+    r = await client.patch(f"/api/players/{player['id']}", json={"discord_id": discord}, headers=headers)
+    assert r.status_code == 200, r.text
+
+
+class TestAdminMatchFilters:
+    async def test_admin_match_status_filters(self, client, admin_headers, admin_allowlist):
+        a = await _player(client, admin_headers, "flt-a")
+        await _player(client, admin_headers, "flt-b")
+        await _link(client, admin_headers, a, "970001")
+        confirmed = await _report(client, admin_headers, "flt-a", "flt-b", 3, 1)
+        assert confirmed.status_code == 200
+        reporter = _client_for("970001", "flt-a")
+        try:
+            pending = await _report_async(reporter, "flt-a", "flt-b", 2, 0)
+            assert pending.status_code == 200 and pending.json()["status"] == "pending"
+        finally:
+            await reporter.aclose()
+
+        open_rows = (await client.get("/api/admin/matches?status=open")).json()
+        assert len(open_rows) == 1 and open_rows[0]["status"] == "pending", open_rows
+        assert open_rows[0]["reported_by_name"] == "flt-a"
+        conf_rows = (await client.get("/api/admin/matches?status=confirmed")).json()
+        assert len(conf_rows) == 1 and conf_rows[0]["status"] == "confirmed", conf_rows
+        by_player = (await client.get(f"/api/admin/matches?player_id={a['id']}")).json()
+        assert len(by_player) == 2
+        assert (await client.get("/api/admin/matches?status=bogus")).status_code == 400
+        assert (await client.get("/api/admin/matches?date_from=nope")).status_code == 400
+
+
+class TestPendingForMe:
+    async def test_opponent_sees_pending_and_confirms(self, client, admin_headers, admin_allowlist):
+        a = await _player(client, admin_headers, "pnd-a")
+        b = await _player(client, admin_headers, "pnd-b")
+        await _link(client, admin_headers, a, "971001")
+        await _link(client, admin_headers, b, "971002")
+        reporter = _client_for("971001", "pnd-a")
+        try:
+            rep = await _report_async(reporter, "pnd-a", "pnd-b", 3, 0)
+            assert rep.status_code == 200 and rep.json()["status"] == "pending", rep.text
+            match_id = rep.json()["match_id"]
+            assert (await reporter.get("/api/matches/pending")).json()["matches"] == []
+        finally:
+            await reporter.aclose()
+
+        opponent = _client_for("971002", "pnd-b")
+        try:
+            listed = (await opponent.get("/api/matches/pending")).json()["matches"]
+            assert [m["id"] for m in listed] == [match_id], listed
+            token = await _csrf(opponent)
+            conf = await opponent.post(f"/api/matches/{match_id}/confirm", headers={"X-CSRF-Token": token})
+            assert conf.status_code == 200, conf.text
+            assert (await opponent.get("/api/matches/pending")).json()["matches"] == []
+        finally:
+            await opponent.aclose()
+
+
+class TestPlayerMerge:
+    async def test_admin_merge_moves_records_and_discord_link(self, client, admin_headers, admin_allowlist):
+        target = await _player(client, admin_headers, "merge-keep")
+        source = await _player(client, admin_headers, "merge-dup")
+        await _player(client, admin_headers, "merge-opp")
+        r = await client.patch(f"/api/players/{source['id']}",
+                               json={"discord_id": "972001", "wins": 3, "losses": 1, "elo": 700},
+                               headers=admin_headers)
+        assert r.status_code == 200
+        rep = await _report(client, admin_headers, "merge-dup", "merge-opp", 3, 1)
+        assert rep.status_code == 200, rep.text
+
+        r = await client.post(f"/api/admin/players/{target['id']}/merge",
+                              json={"source_id": source["id"]}, headers=admin_headers)
+        assert r.status_code == 200, r.text
+        players = (await client.get("/api/players")).json()
+        assert {p["username"] for p in players} == {"merge-keep", "merge-opp"}, players
+        kept = next(p for p in players if p["id"] == target["id"])
+        assert kept["discord_id"] == "972001"
+        detail = (await client.get(f"/api/players/{target['id']}")).json()
+        r1 = next(x for x in detail["ratings"] if x["format"] == "1v1")
+        assert r1["wins"] >= 1 and r1["matches_played"] >= 1, r1
+
+        d = await client.delete(f"/api/players/{target['id']}", headers=admin_headers)
+        assert d.status_code == 200, d.text
+
+
+class TestClaimExistingPlayer:
+    async def test_claim_links_account_and_keeps_history(self, client, admin_headers, admin_allowlist):
+        existing = await _player(client, admin_headers, "claim-keep")
+        r = await client.post(f"/api/admin/players/{existing['id']}/adjust-elo",
+                              json={"amount": 50, "reason": "seed"}, headers=admin_headers)
+        assert r.status_code == 200, r.text
+        placeholder = await _player(client, admin_headers, "claim-keep-2")
+        await _link(client, admin_headers, placeholder, "973001")
+
+        from main import app
+        ac = AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
+        ac.cookies.set("session", _make_session_cookie(settings.secret_key, {
+            "user": {"id": "973001", "username": "claim-keep-2", "avatar": None, "is_admin": False},
+            "claim_candidate": existing["id"],
+        }))
+        try:
+            page = await ac.get("/claim")
+            assert page.status_code == 200 and "claim-keep" in page.text
+            token = await _csrf(ac)
+            r = await ac.post("/api/players/claim", headers={"X-CSRF-Token": token})
+            assert r.status_code == 200, r.text
+            assert r.json()["player_id"] == existing["id"]
+
+            players = (await client.get("/api/players")).json()
+            assert {p["username"] for p in players} == {"claim-keep"}, players
+            assert players[0]["discord_id"] == "973001"
+            detail = (await client.get(f"/api/players/{existing['id']}")).json()
+            rating = next(x for x in detail["ratings"] if x["format"] == "1v1")
+            assert rating["elo"] == 550, rating
+
+            prof = await ac.get("/profile")
+            assert prof.status_code == 302 and prof.headers["location"].endswith(f"/player/{existing['id']}")
+            assert (await ac.get("/claim")).status_code == 302
+        finally:
+            await ac.aclose()
+
+
+class TestReportRoster:
+    async def test_non_admin_cannot_create_players_by_typing_names(self, client, admin_headers, admin_allowlist):
+        a = await _player(client, admin_headers, "ros-a")
+        await _player(client, admin_headers, "ros-b")
+        await _link(client, admin_headers, a, "975001")
+        reporter = _client_for("975001", "ros-a")
+        try:
+            token = await _csrf(reporter)
+            r = await reporter.post("/api/matches", json={
+                "format": "1v1", "team_a_player_names": ["ros-a"], "team_b_player_names": ["made-up-name"],
+                "score_a": 3, "score_b": 0,
+            }, headers={"X-CSRF-Token": token})
+            assert r.status_code == 404, r.text
+        finally:
+            await reporter.aclose()
+        names = {p["username"] for p in (await client.get("/api/players")).json()}
+        assert "made-up-name" not in names
+
+        r = await _report(client, admin_headers, "ros-a", "brand-new", 3, 0)
+        assert r.status_code == 200, r.text
+        names = {p["username"] for p in (await client.get("/api/players")).json()}
+        assert "brand-new" in names
+
+
+class TestOwnershipFlag:
+    async def test_profile_reports_owner_only_to_the_owner(self, client, admin_headers, admin_allowlist, anon_client):
+        p = await _player(client, admin_headers, "own-a")
+        await _link(client, admin_headers, p, "976001")
+        owner = _client_for("976001", "own-a")
+        try:
+            mine = (await owner.get(f"/api/players/{p['id']}")).json()
+            assert mine["is_owner"] is True
+        finally:
+            await owner.aclose()
+        assert (await anon_client.get(f"/api/players/{p['id']}")).json()["is_owner"] is False
+        other = _client_for("976002", "someone")
+        try:
+            assert (await other.get(f"/api/players/{p['id']}")).json()["is_owner"] is False
+        finally:
+            await other.aclose()
+
+
+class TestImportColumns:
+    async def test_import_elo_and_discord_columns(self, client, admin_headers, admin_allowlist):
+        csv_text = "username,elo,discord_id\nimp-a,1234,974001\nimp-b,notanumber,\nimp-c\n"
+        r = await client.post(
+            "/api/admin/players/import",
+            files={"file": ("players.csv", csv_text, "text/csv")},
+            headers={"X-CSRF-Token": admin_headers["X-CSRF-Token"]},
+        )
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["created"] == 2 and body["skipped"] == 0 and len(body["errors"]) == 1, body
+        players = {p["username"]: p for p in (await client.get("/api/players")).json()}
+        assert players["imp-a"]["discord_id"] == "974001"
+        assert players["imp-c"]["discord_id"] is None
+        a = (await client.get(f"/api/players/{players['imp-a']['id']}")).json()
+        assert next(x for x in a["ratings"] if x["format"] == "1v1")["elo"] == 1234
+        c = (await client.get(f"/api/players/{players['imp-c']['id']}")).json()
+        assert next(x for x in c["ratings"] if x["format"] == "1v1")["elo"] == settings.starting_elo

@@ -87,6 +87,7 @@
 </div>
 
 <script>
+var IS_ADMIN = {{ is_admin|tojson }};
 let allPlayers = [];
 
 async function loadPlayers() { const res = await fetch('/api/players'); allPlayers = await res.json(); }
@@ -123,7 +124,16 @@ function setupTeam(team) {
         if (e.key === 'Enter') {
             e.preventDefault();
             const v = input.value.trim();
-            if (v && !selected.includes(v)) { selected.push(v); input.value = ''; suggestions.classList.add('hidden'); render(); }
+            if (!v) return;
+            const known = allPlayers.find(p => p.username.toLowerCase() === v.toLowerCase());
+            if (known) {
+                if (!selected.some(n => n.toLowerCase() === known.username.toLowerCase())) selected.push(known.username);
+                input.value = ''; suggestions.classList.add('hidden'); render();
+            } else if (IS_ADMIN) {
+                if (!selected.includes(v)) { selected.push(v); input.value = ''; suggestions.classList.add('hidden'); render(); }
+            } else {
+                showResult('Pick a player from the suggestions. Ask an admin to add a new player.', 'error');
+            }
         }
     });
     document.addEventListener('click', (e) => { if (!e.target.closest(`#${inputId}, #${suggestId}`)) suggestions.classList.add('hidden'); });
