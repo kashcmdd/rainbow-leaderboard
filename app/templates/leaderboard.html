@@ -173,7 +173,7 @@ async function loadLeaderboard() {
                         <span class="num text-[12px]"><span style="color:var(--win)">${first.wins}W</span> <span class="text-ink3">/</span> <span style="color:var(--loss)">${first.losses}L</span> <span class="text-ink3">/</span> ${wr1}%</span>
                     </div>
                 </div>
-                <img src="/static/rank-icons/${first.rank_title.toLowerCase().replace(/ /g, '_')}.svg" alt="" class="h-16 w-16 shrink-0 sm:h-20 sm:w-20">
+                <img src="/static/rank-icons/${first.rank_title.toLowerCase().replace(/ /g, '_')}.png" alt="" class="h-16 w-16 shrink-0 sm:h-20 sm:w-20">
             </div>
             <div class="mt-5 flex items-end justify-between gap-4">
                 <div>
@@ -193,7 +193,7 @@ async function loadLeaderboard() {
             const wr = (e.win_rate * 100).toFixed(0);
             html += `<a href="${e._linkPrefix}${e._id}" class="flex items-center gap-3 border-t p-3 sm:p-4" style="border-color:var(--line-strong);background:var(--panel);">
                 <span class="display w-7 shrink-0 text-[22px] leading-none text-ink3">0${place}</span>
-                <img src="/static/rank-icons/${e.rank_title.toLowerCase().replace(/ /g, '_')}.svg" alt="" class="h-10 w-10 shrink-0">
+                <img src="/static/rank-icons/${e.rank_title.toLowerCase().replace(/ /g, '_')}.png" alt="" class="h-10 w-10 shrink-0">
                 <div class="min-w-0 flex-1">
                     <div class="truncate text-[15px] font-semibold">${esc(e.name)}</div>
                     <div class="mt-0.5 flex items-center gap-2"><span class="rank-chip" style="--rank-color:${rc}">${e.rank_title}</span><span class="micro">${wr}%</span></div>
@@ -248,7 +248,7 @@ async function loadLeaderboard() {
             </td>
             <td class="hidden sm:table-cell">
                 <span class="rank-chip !px-1.5 !text-[9px] md:!px-2.5 md:!text-[10px]" style="--rank-color:${rc}">
-                    <img src="/static/rank-icons/${entry.rank_title.toLowerCase().replace(/ /g, '_')}.svg" alt="" class="h-3.5 w-3.5">
+                    <img src="/static/rank-icons/${entry.rank_title.toLowerCase().replace(/ /g, '_')}.png" alt="" class="h-3.5 w-3.5">
                     ${entry.rank_title}
                 </span>
             </td>

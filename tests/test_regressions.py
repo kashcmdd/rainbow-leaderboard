@@ -742,3 +742,25 @@ class TestSeasonStart:
             r = await client.post("/api/admin/seasons",
                                   json={"name": "Bad", "length_days": days}, headers=admin_headers)
             assert r.status_code == 400, (days, r.text)
+
+
+class TestRankIcons:
+    async def test_every_rank_has_its_icon(self, anon_client):
+        from app.ranks import RANKS, TOP_RANKS
+
+        icons = Path(__file__).resolve().parent.parent / "app" / "static" / "rank-icons"
+        names = [n for n, _, _ in RANKS] + [n for n, _ in TOP_RANKS]
+        missing = [n for n in names if not (icons / (n.lower().replace(" ", "_") + ".png")).is_file()]
+        assert missing == [], missing
+        assert (await anon_client.get("/static/rank-icons/top_1.png")).status_code == 200
+
+    async def test_ratings_page_icons_exist(self, anon_client):
+        import re
+
+        page = await anon_client.get("/ratings")
+        assert page.status_code == 200
+        icons = Path(__file__).resolve().parent.parent / "app" / "static" / "rank-icons"
+        refs = set(re.findall(r"rank-icons/([a-z0-9_]+\.png)", page.text))
+        assert refs, "ratings page references no rank icons"
+        missing = sorted(r for r in refs if not (icons / r).is_file())
+        assert missing == [], missing

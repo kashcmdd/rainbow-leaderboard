@@ -456,7 +456,7 @@ function renderPlayerTable() {
       <td class="py-2.5 px-2 text-right text-sm text-ink">${r.wins}</td>
       <td class="py-2.5 px-2 text-right text-sm text-ink">${r.losses}</td>
       <td class="py-2.5 px-2 text-ink3 text-sm">${r.matches_played}</td>
-      <td class="py-2.5 px-2"><div class="flex items-center gap-1.5"><img src="/static/rank-icons/${rank[0].toLowerCase().replace(/ /g, '_')}.svg" alt="" class="h-4 w-4"><span class="text-[11px] font-semibold whitespace-nowrap rank-elo" style="--rank-color:${rank[2]}">${rank[0]}</span></div></td>
+      <td class="py-2.5 px-2"><div class="flex items-center gap-1.5"><img src="/static/rank-icons/${rank[0].toLowerCase().replace(/ /g, '_')}.png" alt="" class="h-4 w-4"><span class="text-[11px] font-semibold whitespace-nowrap rank-elo" style="--rank-color:${rank[2]}">${rank[0]}</span></div></td>
       <td class="py-2.5 px-2 text-center hidden lg:table-cell">${isOwner ? `<span class="badge badge-warn">Owner</span>` : `<button class="admin-toggle text-xs font-bold px-2 py-1.5 rounded-lg transition-all" data-id="${p.id}" style="background:${p.is_admin?'color-mix(in srgb, var(--signal) 15%, transparent)':'transparent'};color:${p.is_admin?'var(--signal)':'var(--ink-3)'};border:1px solid ${p.is_admin?'var(--signal-line)':'var(--line)'};">${p.is_admin?'Admin':'User'}</button>`}</td>
       <td class="py-2.5 px-2 text-right"><div class="flex items-center justify-end gap-1">
         <button class="ban-btn text-[10px] font-bold px-3 py-2 rounded-lg transition-all" style="background:${banned?'color-mix(in srgb, var(--win) 10%, transparent)':'color-mix(in srgb, var(--loss) 10%, transparent)'};color:${banned?'var(--win)':'var(--loss)'};border:none;" data-id="${p.id}">${banned?'Unban':'Ban'}</button>
@@ -481,7 +481,7 @@ function renderPlayerTable() {
         <div class="min-w-0 flex-1">
           <div class="open-profile truncate text-[14px] font-semibold" style="color:${banned?'var(--loss)':'var(--ink)'}" data-id="${p.id}">${esc(p.username)}${banned?' [BANNED]':''}</div>
           <div class="mt-1 flex flex-wrap items-center gap-2">
-            <img src="/static/rank-icons/${rankIcon}.svg" alt="" class="h-4 w-4">
+            <img src="/static/rank-icons/${rankIcon}.png" alt="" class="h-4 w-4">
             <span class="rank-chip" style="--rank-color:${rank[2]}">${rank[0]}</span>
             <span class="num text-[13px] rank-elo" style="--rank-color:${rank[2]}">${r.elo}</span>
             <span class="micro">${r.wins}W ${r.losses}L ${r.matches_played}M</span>

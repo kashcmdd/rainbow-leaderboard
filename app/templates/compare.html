@@ -104,7 +104,7 @@ function renderComparison(container, data) {
         for (var i = 0; i < player.ratings.length; i++) { totWins += player.ratings[i].wins; totLosses += player.ratings[i].losses; }
         var wr = totWins + totLosses > 0 ? (totWins / (totWins + totLosses) * 100).toFixed(0) : 0;
         var initial = player.username.charAt(0).toUpperCase();
-        var rankIcon = best.rank_title.toLowerCase().replace(/ /g, '_') + '.svg';
+        var rankIcon = best.rank_title.toLowerCase().replace(/ /g, '_') + '.png';
         return '<div class="panel p-3 sm:p-5" style="border-top:2px solid ' + (side === 1 ? 'var(--signal)' : 'var(--line-strong)') + '">' +
             '<div class="flex flex-col items-center text-center">' +
             '<div class="flex h-12 w-12 items-center justify-center overflow-hidden border text-base font-semibold sm:h-16 sm:w-16 sm:text-lg" style="border-color:var(--line);background:var(--panel-2);color:var(--ink-2)">' +
