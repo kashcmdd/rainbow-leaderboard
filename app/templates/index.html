@@ -57,7 +57,9 @@ async function loadStats() {
     const activity = await activityRes.json();
     const feed = document.getElementById('activityFeed');
     if (activity.length === 0) {
-        feed.innerHTML = '<div class="py-8 text-center text-xs text-ink3">No activity yet.</div>';
+        feed.innerHTML = '<div class="py-10 text-center">' +
+            '<p class="text-[13px] text-ink2">No matches yet — the ladder is waiting for its first result.</p>' +
+            '<a href="/report" class="btn btn-pink mt-4">Report the first match</a></div>';
     } else {
         const rows = activity.map(a => {
             const icon = a.type === 'match'

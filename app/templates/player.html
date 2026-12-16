@@ -228,6 +228,8 @@ function renderProfile(root, state) {
     for (var i = 0; i < p.ratings.length; i++) { totWins += p.ratings[i].wins; totLosses += p.ratings[i].losses; }
     var totPlayed = totWins + totLosses;
     var wr = totPlayed > 0 ? (totWins / totPlayed) * 100 : 0;
+    var multiFormat = p.ratings.length > 1;
+    var formatNote = multiFormat ? ' · all formats' : '';
 
     var sparkData = [];
     if (state.matches.length > 0) {
@@ -291,7 +293,7 @@ function renderProfile(root, state) {
         '<div class="mt-2 flex flex-wrap items-center gap-2 sm:mt-3">' +
         '<span class="rank-chip" style="--rank-color:' + rank.color + '">' +
         '<img src="/static/rank-icons/' + rankFilename + '" alt="" class="h-3.5 w-3.5">' + esc(rank.label) + '</span>' +
-        '<span class="micro">' + totPlayed.toLocaleString() + ' matches</span>' +
+        '<span class="micro">' + totPlayed.toLocaleString() + ' matches' + formatNote + '</span>' +
         '<span class="micro" style="color:var(--ink-2)">' + wr.toFixed(0) + '% WR</span>' +
         (best && best.provisional ? '<span class="badge badge-warn" title="Rating is still settling">Provisional</span>' : '') +
         (best && best.streak ? '<span class="badge ' + (best.streak > 0 ? 'badge-win' : 'badge-loss') + '" title="Current win/loss streak">' + (best.streak > 0 ? '+' : '') + best.streak + ' streak</span>' : '') +
@@ -324,7 +326,7 @@ function renderProfile(root, state) {
 
     var body = '<section class="section mb-0" style="border-top:0;padding-top:0">' +
         '<div class="section-head"><h3 class="stat-label mb-0">Performance</h3>' +
-        '<span class="micro"><span style="color:var(--win)">' + totWins + 'W</span> <span class="text-ink3">/</span> <span style="color:var(--loss)">' + totLosses + 'L</span></span></div>' +
+        '<span class="micro">' + (multiFormat ? 'All formats · ' : '') + '<span style="color:var(--win)">' + totWins + 'W</span> <span class="text-ink3">/</span> <span style="color:var(--loss)">' + totLosses + 'L</span></span></div>' +
         '<div class="space-y-4">' +
         renderBar('Wins', totWins, totPlayed, 'var(--win)', 200) +
         renderBar('Losses', totLosses, totPlayed, 'var(--loss)', 320) +
