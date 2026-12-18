@@ -65,14 +65,25 @@ async def ensure_schema() -> None:
             tables, missing_columns = await _inspect_schema(conn)
 
             if "alembic_version" in tables:
+                # Apply pending migrations first: a new migration may legitimately
+                # add tables that are absent from an older but healthy database.
+                await _run_alembic("upgrade", "head")
+                tables, missing_columns = await _inspect_schema(conn)
                 missing_tables = {t.name for t in Base.metadata.sorted_tables} - tables
                 if missing_tables:
                     raise RuntimeError(
-                        "alembic_version exists but these tables are missing: "
+                        "alembic_version is at head but these tables are missing: "
                         f"{', '.join(sorted(missing_tables))}. Restore the database "
                         "or reset the volume; refusing to serve a partial schema."
                     )
-                await _run_alembic("upgrade", "head")
+                if missing_columns:
+                    details = "; ".join(
+                        f"{t}: {', '.join(cols)}" for t, cols in missing_columns.items()
+                    )
+                    raise RuntimeError(
+                        "alembic_version is at head but columns are missing: "
+                        f"{details}. Restore the database or reset the volume."
+                    )
                 return
 
             if not tables:
