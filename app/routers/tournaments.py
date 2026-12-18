@@ -2,12 +2,14 @@ import math
 import uuid
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app import discord
+from app.config import settings
 from app.csrf import csrf_protect
 from app.database import get_db
 from app.deps import require_admin
@@ -24,10 +26,32 @@ from app.models import (
 )
 from app.ranks import get_rank, recalculate_top_positions
 from app.ratelimit import rate_limit
-from app.routers.matches import _apply_result, _validate_scores, reverse_match_result
+from app.routers.matches import (
+    _apply_result,
+    _avg_snapshot_elo,
+    _is_upset,
+    _rating_snapshot,
+    _team_display,
+    _title_changes,
+    _validate_scores,
+    reverse_match_result,
+)
 from app.schemas import is_valid_format
 
 router = APIRouter(prefix="/api/tournaments", tags=["tournaments"])
+
+
+def _round_label(round_no: int | None, total_rounds: int) -> str:
+    if round_no is None:
+        return "Match"
+    remaining = total_rounds - round_no
+    if remaining == 0:
+        return "Final"
+    if remaining == 1:
+        return "Semifinal"
+    if remaining == 2:
+        return "Quarterfinal"
+    return f"Round {round_no}"
 
 
 async def _log_audit(db, admin_user, action, target_id=None, target_name=None, details=None):
@@ -389,7 +413,7 @@ async def start_tournament(tournament_id: uuid.UUID, db: AsyncSession = Depends(
 
 
 @router.post("/{tournament_id}/report-match")
-async def report_tournament_match(tournament_id: uuid.UUID, body: dict, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect), _rl: None = Depends(rate_limit(120, 60))):
+async def report_tournament_match(tournament_id: uuid.UUID, body: dict, background_tasks: BackgroundTasks, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect), _rl: None = Depends(rate_limit(120, 60))):
     tid = tournament_id
     t = await db.get(Tournament, tid)
     if not t:
@@ -428,8 +452,11 @@ async def report_tournament_match(tournament_id: uuid.UUID, body: dict, db: Asyn
     if not team_a_players or not team_b_players:
         raise HTTPException(status_code=400, detail="Both slots need players before reporting a result")
 
+    was_confirmed = match.status == "confirmed"
+    old_score_a, old_score_b = match.score_a, match.score_b
+    old_winner_team_id = match.winner_team_id
     # A corrected result withdraws its old points first, like an admin edit.
-    if match.status == "confirmed":
+    if was_confirmed:
         later_decided = (await db.execute(
             select(Match.id).where(
                 Match.tournament_id == tournament_id,
@@ -445,9 +472,17 @@ async def report_tournament_match(tournament_id: uuid.UUID, body: dict, db: Asyn
         await reverse_match_result(db, match)
 
     winner = "a" if score_a > score_b else "b"
+    new_winner_team_id = match.team_a_id if winner == "a" else match.team_b_id
+    result_changed = (
+        not was_confirmed
+        or old_score_a != score_a
+        or old_score_b != score_b
+        or old_winner_team_id != new_winner_team_id
+    )
+    before_snapshot = await _rating_snapshot(db, match.format, team_a_players + team_b_players)
     match.score_a = score_a
     match.score_b = score_b
-    match.winner_team_id = match.team_a_id if winner == "a" else match.team_b_id
+    match.winner_team_id = new_winner_team_id
     match.status = "confirmed"
     match.confirmed_at = datetime.now(timezone.utc)
     match.confirmed_by = admin_user["username"]
@@ -460,17 +495,20 @@ async def report_tournament_match(tournament_id: uuid.UUID, body: dict, db: Asyn
     )).scalars().all()
     total_rounds = max((m.bracket_round or 0) for m in all_m) if all_m else 0
 
+    became_completed = False
+    champion_name = None
     next_round = (match.bracket_round or 1) + 1
     if next_round <= total_rounds:
         await _sync_bracket(db, tid)
     else:
         # Final match completed
         t.status = "completed"
+        became_completed = True
         members = (await db.execute(
             select(Player).join(TeamMember).where(TeamMember.team_id == match.winner_team_id)
         )).scalars().all()
-        winner_name = " + ".join(m.username for m in members) if members else "Unknown"
-        await _log_audit(db, admin_user, "tournament_winner", target_name=winner_name, details=f"Won tournament: {t.name}")
+        champion_name = " + ".join(m.username for m in members) if members else "Unknown"
+        await _log_audit(db, admin_user, "tournament_winner", target_name=champion_name, details=f"Won tournament: {t.name}")
 
     await _log_audit(db, admin_user, "report_tournament_match", target_name=t.name, details=f"Match {match_id}: {score_a}-{score_b}")
     await db.commit()
@@ -478,6 +516,41 @@ async def report_tournament_match(tournament_id: uuid.UUID, body: dict, db: Asyn
     if match.format == "1v1":
         await recalculate_top_positions(db)
         await db.commit()
+
+    if settings.discord_webhook_url and result_changed:
+        after_snapshot = await _rating_snapshot(db, match.format, team_a_players + team_b_players)
+        winner_players = team_a_players if winner == "a" else team_b_players
+        loser_players = team_b_players if winner == "a" else team_a_players
+        winner_team = match.team_a if winner == "a" else match.team_b
+        loser_team = match.team_b if winner == "a" else match.team_a
+        winner_avg = _avg_snapshot_elo(before_snapshot, winner_players)
+        loser_avg = _avg_snapshot_elo(before_snapshot, loser_players)
+        payload = discord.build_tournament_result_payload({
+            "match_id": str(match.id),
+            "tournament_id": str(t.id),
+            "tournament_name": t.name,
+            "round": match.bracket_round,
+            "round_label": _round_label(match.bracket_round, total_rounds),
+            "team_a_name": _team_display(match.team_a, team_a_players),
+            "team_b_name": _team_display(match.team_b, team_b_players),
+            "winner_name": _team_display(winner_team, winner_players),
+            "loser_name": _team_display(loser_team, loser_players),
+            "score_a": match.score_a,
+            "score_b": match.score_b,
+            "winner_delta": match.elo_delta_a if winner == "a" else match.elo_delta_b,
+            "loser_delta": match.elo_delta_b if winner == "a" else match.elo_delta_a,
+            "winner_avg_elo": round(winner_avg),
+            "loser_avg_elo": round(loser_avg),
+        }, upset=_is_upset(winner_avg, loser_avg), title_changes=_title_changes(before_snapshot, after_snapshot, team_a_players + team_b_players))
+        background_tasks.add_task(discord.send_webhook, payload)
+        if became_completed and champion_name:
+            champion_payload = discord.build_tournament_completed_payload({
+                "tournament_id": str(t.id),
+                "tournament_name": t.name,
+                "champion_name": champion_name,
+                "format": t.format,
+            })
+            background_tasks.add_task(discord.send_webhook, champion_payload)
     return {"status": "ok"}
 
 
@@ -495,12 +568,12 @@ async def reopen_tournament(tournament_id: uuid.UUID, db: AsyncSession = Depends
 
 
 @router.post("/{tournament_id}/complete")
-async def complete_tournament(tournament_id: uuid.UUID, body: dict, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect), _rl: None = Depends(rate_limit(120, 60))):
+async def complete_tournament(tournament_id: uuid.UUID, body: dict, background_tasks: BackgroundTasks, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect), _rl: None = Depends(rate_limit(120, 60))):
     tid = tournament_id
     t = await db.get(Tournament, tid)
     if not t:
         raise HTTPException(status_code=404, detail="Tournament not found")
-
+    was_completed = t.status == "completed"
     t.status = "completed"
 
     # Find winner from final match
@@ -533,6 +606,14 @@ async def complete_tournament(tournament_id: uuid.UUID, body: dict, db: AsyncSes
         await _log_audit(db, admin_user, "tournament_winner", target_name=winner_name, details=f"Won tournament: {t.name}")
 
     await db.commit()
+    if settings.discord_webhook_url and not was_completed and winner_name:
+        payload = discord.build_tournament_completed_payload({
+            "tournament_id": str(t.id),
+            "tournament_name": t.name,
+            "champion_name": winner_name,
+            "format": t.format,
+        })
+        background_tasks.add_task(discord.send_webhook, payload)
     return {"status": "completed", "winner": winner_name}
 
 

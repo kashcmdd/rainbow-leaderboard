@@ -30,6 +30,9 @@ class Settings(BaseSettings):
     dev_login_username: str = "DevAdmin"
     dev_login_admin: bool = False
     discord_webhook_url: str = ""
+    # Optional shared read-only token for /overlay pages and /api/overlay/*.
+    # Empty keeps overlays public like the public leaderboard endpoints.
+    overlay_token: str = ""
     discord_client_id: str = ""
     discord_client_secret: str = ""
     discord_redirect_uri: str = ""

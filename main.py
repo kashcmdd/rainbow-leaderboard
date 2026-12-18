@@ -18,7 +18,20 @@ from app.csrf import csrf_input
 from app.csrf import router as csrf_router
 from app.database import async_session, engine
 from app.deps import player_for_discord_id
-from app.routers import activity, admin, auth, leaderboard, matches, og, pages, players, stats, teams, tournaments
+from app.routers import (
+    activity,
+    admin,
+    auth,
+    leaderboard,
+    matches,
+    og,
+    overlays,
+    pages,
+    players,
+    stats,
+    teams,
+    tournaments,
+)
 
 settings.validate_runtime()
 
@@ -116,6 +129,7 @@ OPENAPI_TAGS = [
     {"name": "stats", "description": "Headline counts for the landing page."},
     {"name": "og", "description": "Generated 1200x630 match share cards."},
     {"name": "csrf", "description": "CSRF token for mutating requests."},
+    {"name": "overlay", "description": "Read-only compact JSON endpoints for OBS/browser overlays."},
 ]
 
 API_DESCRIPTION = """
@@ -329,6 +343,7 @@ app.include_router(teams.router)
 app.include_router(activity.router)
 app.include_router(stats.router)
 app.include_router(csrf_router)
+app.include_router(overlays.router)
 
 templates.env.globals["csrf_input"] = csrf_input
 

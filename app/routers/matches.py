@@ -10,13 +10,13 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app import glicko2
+from app import discord, glicko2
 from app.config import settings
 from app.csrf import csrf_protect
 from app.database import get_db
 from app.deps import player_for_discord_id, user_is_admin
 from app.models import Match, Player, Rating, RatingHistory, Team, TeamMember
-from app.ranks import recalculate_top_positions
+from app.ranks import get_rank, recalculate_top_positions
 from app.ratelimit import rate_limit
 from app.schemas import MatchDetail, MatchOut, MatchReport, is_valid_format, is_valid_username
 
@@ -297,6 +297,7 @@ async def _update_team_ratings(
 
 
 async def _notify_discord(message: str) -> None:
+    """Legacy plain-content webhook sender (kept for compatibility)."""
     url = settings.discord_webhook_url
     if not url:
         return
@@ -305,6 +306,116 @@ async def _notify_discord(message: str) -> None:
             await client.post(url, json={"content": message, "allowed_mentions": {"parse": []}})
     except Exception:
         logger.warning("Discord webhook failed", exc_info=True)
+
+
+def _team_display(team: Team | None, players: list[Player] | None = None) -> str:
+    if team is not None and team.name and team.name.upper() != "TBD":
+        return team.name
+    if players is not None:
+        names = [p.username for p in players]
+    else:
+        members = getattr(team, "members", None) or []
+        names = [m.player.username for m in members if getattr(m, "player", None)]
+    return " + ".join(names) if names else "TBD"
+
+
+async def _rating_snapshot(db: AsyncSession, format: str, players: list[Player]) -> dict[str, dict]:
+    """Pre/post rating and rank-title snapshot for notification context."""
+    ids = [p.id for p in players]
+    existing = {}
+    if ids:
+        rows = (await db.execute(
+            select(Rating).where(Rating.player_id.in_(ids), Rating.format == format)
+        )).scalars().all()
+        existing = {str(r.player_id): r for r in rows}
+    snapshot = {}
+    for p in players:
+        pid = str(p.id)
+        rating = existing.get(pid)
+        if rating is None:
+            elo = settings.starting_elo
+            top_position = None
+        else:
+            elo = rating.elo
+            top_position = rating.top_position
+        snapshot[pid] = {
+            "elo": elo,
+            "top_position": top_position,
+            "rank_title": get_rank(elo, top_position)[0],
+        }
+    return snapshot
+
+
+def _avg_snapshot_elo(snapshot: dict[str, dict], players: list[Player]) -> float:
+    if not players:
+        return float(settings.starting_elo)
+    return sum(
+        snapshot.get(str(p.id), {}).get("elo", settings.starting_elo) for p in players
+    ) / len(players)
+
+
+def _is_upset(winner_avg: float, loser_avg: float) -> bool:
+    if winner_avg >= loser_avg:
+        return False
+    try:
+        expected = 1.0 / (1.0 + 10.0 ** ((loser_avg - winner_avg) / 400.0))
+    except OverflowError:
+        return True
+    return expected <= 0.40
+
+
+def _title_changes(before: dict[str, dict], after: dict[str, dict], players: list[Player]) -> list[str]:
+    changes = []
+    for p in players:
+        pid = str(p.id)
+        old = before.get(pid)
+        new = after.get(pid)
+        if old and new and old.get("rank_title") != new.get("rank_title"):
+            changes.append(f"{p.username}: {old['rank_title']} → {new['rank_title']}")
+    return changes
+
+
+async def _confirmed_match_payload(
+    db: AsyncSession,
+    match: Match,
+    team_a_players: list[Player],
+    team_b_players: list[Player],
+    before_snapshot: dict[str, dict],
+    winner: str,
+    *,
+    confirmed_by: str | None = None,
+    reported_by_name: str | None = None,
+) -> dict:
+    all_players = team_a_players + team_b_players
+    after_snapshot = await _rating_snapshot(db, match.format, all_players)
+    winner_players = team_a_players if winner == "a" else team_b_players
+    loser_players = team_b_players if winner == "a" else team_a_players
+    winner_team = match.team_a if winner == "a" else match.team_b
+    loser_team = match.team_b if winner == "a" else match.team_a
+    winner_avg = _avg_snapshot_elo(before_snapshot, winner_players)
+    loser_avg = _avg_snapshot_elo(before_snapshot, loser_players)
+    title_changes = _title_changes(before_snapshot, after_snapshot, all_players)
+    data = {
+        "match_id": str(match.id),
+        "format": match.format,
+        "score_a": match.score_a,
+        "score_b": match.score_b,
+        "team_a_name": _team_display(match.team_a, team_a_players),
+        "team_b_name": _team_display(match.team_b, team_b_players),
+        "winner_name": _team_display(winner_team, winner_players),
+        "loser_name": _team_display(loser_team, loser_players),
+        "winner_delta": match.elo_delta_a if winner == "a" else match.elo_delta_b,
+        "loser_delta": match.elo_delta_b if winner == "a" else match.elo_delta_a,
+        "winner_avg_elo": round(winner_avg),
+        "loser_avg_elo": round(loser_avg),
+        "confirmed_by": confirmed_by,
+        "reported_by_name": reported_by_name or match.reported_by_name,
+    }
+    return discord.build_match_confirmed_payload(
+        data,
+        upset=_is_upset(winner_avg, loser_avg),
+        title_changes=title_changes,
+    )
 
 
 async def _apply_player_ratings(
@@ -446,11 +557,10 @@ async def report_match(
     await db.flush()
 
     winner_players = team_a_players if winner == "a" else team_b_players
-    loser_players = team_b_players if winner == "a" else team_a_players
-    winner_score = body.score_a if winner == "a" else body.score_b
-    loser_score = body.score_b if winner == "a" else body.score_a
 
+    before_snapshot = None
     if not pending:
+        before_snapshot = await _rating_snapshot(db, body.format, team_a_players + team_b_players)
         await _apply_result(db, match, team_a_players, team_b_players, winner)
 
     await db.commit()
@@ -460,13 +570,24 @@ async def report_match(
         await recalculate_top_positions(db)
         await db.commit()
 
-    if not pending and settings.discord_webhook_url:
-        winners = " + ".join(p.username for p in winner_players)
-        losers = " + ".join(p.username for p in loser_players)
-        message = f"{winners} won {winner_score}-{loser_score} vs {losers} ({body.format})"
-        if settings.public_base_url:
-            message += f" {settings.public_base_url.rstrip('/')}/match/{match.id}"
-        background_tasks.add_task(_notify_discord, message)
+    if settings.discord_webhook_url:
+        if pending:
+            payload = discord.build_match_reported_payload({
+                "match_id": str(match.id),
+                "format": match.format,
+                "score_a": match.score_a,
+                "score_b": match.score_b,
+                "team_a_name": _team_display(team_a, team_a_players),
+                "team_b_name": _team_display(team_b, team_b_players),
+                "reported_by_name": session_user.get("username"),
+            })
+        else:
+            payload = await _confirmed_match_payload(
+                db, match, team_a_players, team_b_players, before_snapshot, winner,
+                confirmed_by=session_user.get("username"),
+                reported_by_name=session_user.get("username"),
+            )
+        background_tasks.add_task(discord.send_webhook, payload)
 
     first_winner_id = str(winner_players[0].id) if winner_players else None
 
@@ -648,6 +769,7 @@ async def confirm_match(
     team_a_players = [m.player for m in match.team_a.members if m.player]
     team_b_players = [m.player for m in match.team_b.members if m.player]
     winner = "a" if match.winner_team_id == match.team_a_id else "b"
+    before_snapshot = await _rating_snapshot(db, match.format, team_a_players + team_b_players)
     await _apply_result(db, match, team_a_players, team_b_players, winner)
     match.status = "confirmed"
     match.confirmed_by = session_user.get("username")
@@ -660,14 +782,12 @@ async def confirm_match(
         await db.commit()
 
     if settings.discord_webhook_url:
-        winner_players = team_a_players if winner == "a" else team_b_players
-        loser_players = team_b_players if winner == "a" else team_a_players
-        winners = " + ".join(p.username for p in winner_players)
-        losers = " + ".join(p.username for p in loser_players)
-        message = f"{winners} won {match.score_a}-{match.score_b} vs {losers} ({match.format})"
-        if settings.public_base_url:
-            message += f" {settings.public_base_url.rstrip('/')}/match/{match.id}"
-        background_tasks.add_task(_notify_discord, message)
+        payload = await _confirmed_match_payload(
+            db, match, team_a_players, team_b_players, before_snapshot, winner,
+            confirmed_by=session_user.get("username"),
+            reported_by_name=match.reported_by_name,
+        )
+        background_tasks.add_task(discord.send_webhook, payload)
 
     return {
         "status": "confirmed",

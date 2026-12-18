@@ -50,7 +50,8 @@ Glicko-2 ratings, seasons, tournaments, confirmed match reporting, Rainbow Six m
 **Experience**
 - #1 spotlight, rank art for every tier, dark and light themes, responsive from 390px up.
 - Generated 1200×630 match share cards at `/og/match/{id}.png`.
-- CSV/JSON leaderboard export and an optional Discord webhook.
+- CSV/JSON leaderboard export and rich Discord webhook notifications.
+- OBS/browser overlay pages for standings, live results/queue and season standings, with transparent/minimal styling and auto-refresh.
 
 **Admin**
 - Player management, ELO adjustments with reasons (recorded in rating history), match editing, notes, bulk CSV import.
@@ -97,7 +98,8 @@ PUBLIC_BASE_URL=http://localhost:8090
 DISCORD_CLIENT_ID=
 DISCORD_CLIENT_SECRET=
 DISCORD_REDIRECT_URI=http://localhost:8090/auth/callback
-DISCORD_WEBHOOK_URL=           # optional match announcements
+DISCORD_WEBHOOK_URL=           # optional rich match/season/tournament notifications
+OVERLAY_TOKEN=                 # optional shared token for OBS/browser overlays
 REQUIRE_MATCH_CONFIRMATION=true
 AUTO_CLOSE_SEASONS=false
 ```
@@ -107,6 +109,54 @@ AUTO_CLOSE_SEASONS=false
 ### Local sign-in without Discord
 
 For a local or tailnet test, set `DEV_LOGIN_DISCORD_ID` and open `/auth/dev`. Set `DEV_LOGIN_ADMIN=true` for admin rights. Unset both in production — while they are set, anyone who can reach the site can use that login.
+
+## OBS / browser overlays
+
+Read-only overlay pages are designed for OBS browser sources (and any browser)
+and need no session cookie or CSRF token:
+
+| Page | What it shows | Default refresh |
+| --- | --- | --- |
+| `/overlay/leaderboard?format=1v1&limit=10` | Top-N live standings, ranks and records | 15 s |
+| `/overlay/live?format=1v1&limit=5` | Latest confirmed result, recent results, ready tournament queue and a pending-confirmation count | 8 s |
+| `/overlay/season?season_id=&limit=10` | Active season standings or an archived season snapshot | 30 s |
+
+Query options:
+
+- `format` — `1v1` through `5v5` (leaderboard/live; default `1v1`).
+- `limit` — 1–25 for leaderboard/season, 1–10 for live.
+- `bg` — `transparent` (default; transparent page with translucent cards) or `minimal` (compact dark frame).
+- `season_id` — optional archived/active season UUID for `/overlay/season`; defaults to the active season, or the latest archived one if none is active.
+- `token` — required only when `OVERLAY_TOKEN` is configured. The same token can be sent to API endpoints as `X-Overlay-Token` or `Authorization: Bearer …`.
+
+The pages poll `/api/overlay/leaderboard`, `/api/overlay/live` and
+`/api/overlay/season` (capped at 120 requests/minute per client, `no-store`,
+`noindex`). Pending reports never broadcast their teams or scores: the live
+overlay only exposes a count of unconfirmed results, the latest confirmed
+matches, and tournament queue matches whose two slots are already known.
+
+## Discord notifications
+
+Setting `DISCORD_WEBHOOK_URL` enables structured embeds for:
+
+- a pending match report waiting on opponent confirmation;
+- a confirmed match, with an upset callout when the lower-rated side wins and
+  rank/title changes for participating players;
+- a closed season with champion and podium, plus the next season name;
+- tournament match results (with round label/upset/title changes) and the
+  tournament champion.
+
+Webhook payloads always set `allowed_mentions: {"parse": []}`. Duplicate
+confirmations are idempotent (row locks and early returns), unchanged corrected
+tournament results do not re-notify, and season/champion notifications fire only
+on transitions.
+
+## R6 stats integration
+
+No reliable free public Ubisoft stats API exists, and we will not scrape
+Ubisoft/Tracker.gg or collect credentials without approval. The [source
+research and proposed opt-in stats.cc adapter design](docs/r6-stats.md) are
+documented separately; stats/operator/rank sync is deferred for a future slice.
 
 ## Development
 
@@ -138,7 +188,7 @@ tests/                # pytest suite
 main.py               # FastAPI entrypoint
 ```
 
-`PRODUCT.md` holds the product context and `DESIGN.md` the design system (tokens, type, components, motion).
+`PRODUCT.md` holds the product context, `DESIGN.md` the design system (tokens, type, components, motion), and `docs/r6-stats.md` the R6 stats source research and deferred integration plan.
 
 ## API
 
@@ -147,6 +197,9 @@ Interactive docs are at `/docs` (Swagger) and `/redoc`.
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/api/leaderboard/{format}` | Standings (`?season=` for archives) |
+| GET | `/api/overlay/leaderboard` | Compact standings payload for browser overlays |
+| GET | `/api/overlay/live` | Latest result, tournament queue and pending count for overlays |
+| GET | `/api/overlay/season` | Active or archived season standings for overlays |
 | GET | `/api/matches` | Confirmed match history |
 | GET | `/api/matches/{id}` | Match detail, status and metadata |
 | POST | `/api/matches/preview` | ELO preview without writing |

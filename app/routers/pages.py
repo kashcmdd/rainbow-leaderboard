@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -9,6 +9,7 @@ from app.config import settings
 from app.csrf import csrf_input
 from app.database import get_db
 from app.deps import player_for_discord_id
+from app.overlays import require_overlay_access
 from app.schemas import is_valid_format
 
 router = APIRouter(tags=["pages"])
@@ -130,4 +131,66 @@ async def report_page(request: Request, db: AsyncSession = Depends(get_db)):
         return RedirectResponse(url="/", status_code=302)
     return templates.TemplateResponse(request, "report_match.html", {
         "is_admin": await _is_admin(request, db),
+    })
+
+
+def _overlay_bg(value: str) -> str:
+    return value if value in ("transparent", "minimal") else "transparent"
+
+
+@router.get("/overlay/leaderboard", response_class=HTMLResponse)
+async def overlay_leaderboard_page(
+    request: Request,
+    format: str = Query("1v1"),
+    limit: int = Query(10, ge=1, le=25),
+    bg: str = Query("transparent"),
+    _: None = Depends(require_overlay_access),
+):
+    if not is_valid_format(format):
+        raise HTTPException(status_code=400, detail="format must be 1v1 through 5v5")
+    return templates.TemplateResponse(request, "overlay_leaderboard.html", {
+        "format": format,
+        "limit": limit,
+        "bg": _overlay_bg(bg),
+        "refresh_seconds": 15,
+        "overlay_kind": "leaderboard",
+        "season_id": "",
+    })
+
+
+@router.get("/overlay/live", response_class=HTMLResponse)
+async def overlay_live_page(
+    request: Request,
+    format: str = Query("1v1"),
+    limit: int = Query(5, ge=1, le=10),
+    bg: str = Query("transparent"),
+    _: None = Depends(require_overlay_access),
+):
+    if not is_valid_format(format):
+        raise HTTPException(status_code=400, detail="format must be 1v1 through 5v5")
+    return templates.TemplateResponse(request, "overlay_live.html", {
+        "format": format,
+        "limit": limit,
+        "bg": _overlay_bg(bg),
+        "refresh_seconds": 8,
+        "overlay_kind": "live",
+        "season_id": "",
+    })
+
+
+@router.get("/overlay/season", response_class=HTMLResponse)
+async def overlay_season_page(
+    request: Request,
+    season_id: str = Query(""),
+    limit: int = Query(10, ge=1, le=25),
+    bg: str = Query("transparent"),
+    _: None = Depends(require_overlay_access),
+):
+    return templates.TemplateResponse(request, "overlay_season.html", {
+        "format": "1v1",
+        "limit": limit,
+        "bg": _overlay_bg(bg),
+        "refresh_seconds": 30,
+        "overlay_kind": "season",
+        "season_id": season_id,
     })

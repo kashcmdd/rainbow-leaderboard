@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>{% block title %}Vantage Overlay{% endblock %}</title>
+<link rel="stylesheet" href="/static/css/overlay.css">
+</head>
+<body class="ov ov-bg-{{ bg|default('transparent') }}" data-refresh="{{ refresh_seconds|default(15) }}">
+<main class="ov-frame ov-frame-{{ overlay_kind|default('leaderboard') }}" id="overlayRoot"
+      data-kind="{{ overlay_kind|default('leaderboard') }}"
+      data-format="{{ format|default('1v1') }}"
+      data-limit="{{ limit|default(10) }}"
+      data-season-id="{{ season_id|default('') }}">
+    <header class="ov-head">
+        <div class="ov-brand"><span class="ov-mark" aria-hidden="true"></span><span>VANTAGE</span></div>
+        <div class="ov-meta" id="overlayMeta">Loading…</div>
+    </header>
+    <section class="ov-body" id="overlayBody" aria-live="polite" aria-busy="true">
+        <div class="ov-empty">Loading overlay…</div>
+    </section>
+    <footer class="ov-foot">
+        <span id="overlayFoot">Vantage ladder</span>
+        <span id="overlayStatus" class="ov-status" data-state="loading">connecting</span>
+    </footer>
+</main>
+<script src="/static/js/overlay.js"></script>
+</body>
+</html>

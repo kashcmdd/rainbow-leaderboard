@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app import discord
 from app.config import settings
 from app.models import AuditLog, Player, Rating, Season, SeasonSnapshot
 from app.ranks import get_rank
@@ -38,13 +39,16 @@ async def close_season(
         if (r.matches_played or 0) > 0 or (r.wins or 0) + (r.losses or 0) > 0
     ]
 
+    top_rows = []
+    champion = None
     for pos, rating in enumerate(ratings, 1):
         player = await db.get(Player, rating.player_id)
+        player_name = player.username if player else "Unknown"
         rank_title, rank_color = get_rank(rating.elo, rating.top_position)
         db.add(SeasonSnapshot(
             season_id=current.id,
             player_id=rating.player_id,
-            player_name=player.username if player else "Unknown",
+            player_name=player_name,
             elo=rating.elo,
             rank_title=rank_title,
             rank_color=rank_color,
@@ -52,6 +56,11 @@ async def close_season(
             losses=rating.losses,
             position=pos,
         ))
+        row = {"name": player_name, "elo": rating.elo, "wins": rating.wins or 0, "losses": rating.losses or 0}
+        if len(top_rows) < 3:
+            top_rows.append(row)
+        if pos == 1:
+            champion = row
 
     current.status = "archived"
     current.end_date = datetime.now(timezone.utc)
@@ -83,6 +92,15 @@ async def close_season(
         target_name=name,
     ))
     await db.commit()
+    if settings.discord_webhook_url:
+        payload = discord.build_season_closed_payload({
+            "season_name": current.name,
+            "new_season_name": new_name,
+            "champion": champion,
+            "top": top_rows,
+            "player_count": len(ratings),
+        })
+        await discord.send_webhook(payload)
     return {
         "status": "closed",
         "archived_season": str(current.id),
