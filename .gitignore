@@ -7,3 +7,6 @@ venv/
 node_modules/
 *.db
 .DS_Store
+# Test runs upload avatars into this folder; production uses its own volume.
+app/static/avatars/*
+!app/static/avatars/.gitkeep
