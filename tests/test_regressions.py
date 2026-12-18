@@ -543,8 +543,7 @@ PNG = bytes.fromhex(
 
 
 class TestDeploymentDetails:
-    async def test_avatar_upload_uses_the_public_origin(self, client, admin_headers, monkeypatch):
-        monkeypatch.setattr(settings, "public_base_url", "https://vantage.example")
+    async def test_avatar_upload_url_is_host_agnostic(self, client, admin_headers):
         p = await _player(client, admin_headers, "avatar-origin")
         r = await client.post(
             f"/api/players/{p['id']}/avatar",
@@ -552,7 +551,8 @@ class TestDeploymentDetails:
             headers={"X-CSRF-Token": admin_headers["X-CSRF-Token"]},
         )
         assert r.status_code == 200, r.text
-        assert r.json()["avatar_url"].startswith("https://vantage.example/static/avatars/")
+        url = r.json()["avatar_url"]
+        assert url.startswith("/static/avatars/") and url.endswith(".png"), url
 
     async def test_rate_limit_keys_on_the_forwarded_client(self, anon_client):
         first = {"X-Forwarded-For": "203.0.113.9"}
@@ -947,3 +947,70 @@ class TestImportColumns:
         assert next(x for x in a["ratings"] if x["format"] == "1v1")["elo"] == 1234
         c = (await client.get(f"/api/players/{players['imp-c']['id']}")).json()
         assert next(x for x in c["ratings"] if x["format"] == "1v1")["elo"] == settings.starting_elo
+
+
+class TestOAuthOrigins:
+    async def _authorize(self, anon_client, monkeypatch, host, proto="https"):
+        from urllib.parse import parse_qs, urlparse
+
+        monkeypatch.setattr(settings, "discord_client_id", "1234")
+        monkeypatch.setattr(settings, "discord_client_secret", "secret")
+        monkeypatch.setattr(settings, "discord_redirect_uri", "https://nitro.example:8457/auth/callback")
+        monkeypatch.setattr(settings, "public_base_url", "https://vantage.nitrocmd.app")
+        r = await anon_client.get("/auth/discord", headers={"Host": host, "X-Forwarded-Proto": proto})
+        assert r.status_code == 302, r.text
+        query = parse_qs(urlparse(r.headers["location"]).query)
+        return query, r
+
+    async def test_authorize_picks_callback_for_the_request_origin(self, anon_client, monkeypatch):
+        query, _ = await self._authorize(anon_client, monkeypatch, "vantage.nitrocmd.app")
+        assert query["redirect_uri"] == ["https://vantage.nitrocmd.app/auth/callback"]
+
+        query, _ = await self._authorize(anon_client, monkeypatch, "nitro.example:8457")
+        assert query["redirect_uri"] == ["https://nitro.example:8457/auth/callback"]
+
+        # An unexpected Host header falls back to the configured redirect URI.
+        query, _ = await self._authorize(anon_client, monkeypatch, "evil.example")
+        assert query["redirect_uri"] == ["https://nitro.example:8457/auth/callback"]
+
+    async def test_callback_exchanges_with_the_same_redirect_uri(self, anon_client, monkeypatch):
+
+        seen = {}
+
+        class FakeResponse:
+            def __init__(self, payload):
+                self.status_code = 200
+                self._payload = payload
+
+            def json(self):
+                return self._payload
+
+        class FakeAsyncClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def post(self, url, data=None, headers=None):
+                seen["token"] = dict(data or {})
+                return FakeResponse({"access_token": "tok"})
+
+            async def get(self, url, headers=None):
+                return FakeResponse({
+                    "id": "99112233", "username": "origin-newbie",
+                    "global_name": "origin-newbie", "avatar": None,
+                })
+
+        monkeypatch.setattr("app.routers.auth.httpx.AsyncClient", FakeAsyncClient)
+        query, _ = await self._authorize(anon_client, monkeypatch, "vantage.nitrocmd.app")
+        state = query["state"][0]
+        r = await anon_client.get(
+            f"/auth/callback?code=abc&state={state}",
+            headers={"Host": "vantage.nitrocmd.app"},
+        )
+        assert r.status_code == 302 and r.headers["location"] == "/", r.text
+        assert seen["token"]["redirect_uri"] == "https://vantage.nitrocmd.app/auth/callback"

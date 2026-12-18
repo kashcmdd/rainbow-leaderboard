@@ -545,8 +545,7 @@ async def admin_set_avatar(player_id: uuid.UUID, request: Request, db: AsyncSess
     filename = f"{player_id}_{uuid.uuid4().hex[:8]}{ext}"
     filepath = AVATAR_DIR / filename
     filepath.write_bytes(contents)
-    base = (settings.public_base_url or str(request.base_url)).rstrip("/")
-    avatar_url = f"{base}/static/avatars/{filename}"
+    avatar_url = f"/static/avatars/{filename}"
     player.avatar_url = avatar_url
     await _log_audit(db, admin_user, "set_avatar", target_id=player_id, target_name=player.username)
     await db.commit()

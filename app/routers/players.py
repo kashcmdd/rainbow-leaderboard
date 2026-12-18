@@ -403,8 +403,9 @@ async def set_avatar(
         filename = f"{player_id}_{uuid.uuid4().hex[:8]}{ext}"
         filepath = AVATAR_DIR / filename
         filepath.write_bytes(contents)
-        base = (settings.public_base_url or str(request.base_url)).rstrip("/")
-        avatar_url = f"{base}/static/avatars/{filename}"
+        # Relative path: the same upload must resolve on every hostname the
+        # app is served from (tailnet name and public tunnel domain).
+        avatar_url = f"/static/avatars/{filename}"
         player.avatar_url = avatar_url
     else:
         try:

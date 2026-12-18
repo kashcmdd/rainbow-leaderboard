@@ -37,6 +37,32 @@ def _discord_avatar_url(user_id: str, avatar_hash: str) -> str:
     return f"https://cdn.discordapp.com/avatars/{user_id}/{avatar_hash}.{ext}"
 
 
+def _allowed_callback_uris() -> set[str]:
+    allowed = set()
+    if settings.discord_redirect_uri:
+        allowed.add(settings.discord_redirect_uri.rstrip("/"))
+    if settings.public_base_url:
+        allowed.add(settings.public_base_url.rstrip("/") + "/auth/callback")
+    return allowed
+
+
+def _callback_uri_for(request: Request) -> str:
+    """Pick the OAuth callback for the hostname the sign-in started on.
+
+    Sessions are host-scoped, so the callback has to come back to the same
+    host the state cookie lives on. Only the callback URLs configured as the
+    canonical public URL and the Discord redirect URL are ever returned; any
+    other Host header falls back to the configured redirect URI.
+    """
+    from urllib.parse import urlparse
+
+    host = (request.headers.get("host") or request.url.netloc or "").strip().lower()
+    for uri in sorted(_allowed_callback_uris()):
+        if urlparse(uri).netloc.lower() == host:
+            return uri
+    return settings.discord_redirect_uri
+
+
 @router.get("/login")
 async def login(request: Request):
     user = request.session.get("user")
@@ -52,10 +78,12 @@ async def discord_login(request: Request, _rl: None = Depends(rate_limit(20, 60)
     if not settings.discord_client_id or not settings.discord_client_secret:
         return RedirectResponse(url="/auth/login?error=not_configured", status_code=302)
     state = secrets.token_urlsafe(32)
+    redirect_uri = _callback_uri_for(request)
     request.session["oauth_state"] = state
+    request.session["oauth_redirect_uri"] = redirect_uri
     params = {
         "client_id": settings.discord_client_id,
-        "redirect_uri": settings.discord_redirect_uri,
+        "redirect_uri": redirect_uri,
         "response_type": "code",
         "scope": "identify",
         "state": state,
@@ -112,6 +140,7 @@ async def dev_login(
 @router.get("/callback")
 async def callback(request: Request, code: str, state: str = None, db: AsyncSession = Depends(get_db), _rl: None = Depends(rate_limit(30, 60))):
     expected = request.session.pop("oauth_state", None)
+    redirect_uri = request.session.pop("oauth_redirect_uri", None) or settings.discord_redirect_uri
     if not expected or not state or state != expected:
         return RedirectResponse(url="/auth/login?error=failed", status_code=302)
     data = {
@@ -119,7 +148,7 @@ async def callback(request: Request, code: str, state: str = None, db: AsyncSess
         "client_secret": settings.discord_client_secret,
         "grant_type": "authorization_code",
         "code": code,
-        "redirect_uri": settings.discord_redirect_uri,
+        "redirect_uri": redirect_uri,
     }
     headers = {"Content-Type": "application/x-www-form-urlencoded"}
 
