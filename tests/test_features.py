@@ -667,10 +667,9 @@ class TestStartingRating:
         assert rating["rd"] == settings.starting_rd
         assert rating["provisional"] is True
 
+        # Accounts that have not played yet do not appear in the standings.
         board = (await client.get("/api/leaderboard/1v1")).json()
-        entry = next(e for e in board if e["name"] == "fresh-player")
-        assert entry["provisional"] is True
-        assert entry["rd"] == settings.starting_rd
+        assert all(e["name"] != "fresh-player" for e in board)
 
         async with async_session() as db:
             stored = (await db.execute(

@@ -128,7 +128,7 @@ async function loadTournament() {
   }));
 }
 
-function esc(s) { const d = document.createElement('div'); d.textContent = s || 'TBD'; return d.innerHTML; }
+function esc(s) { return String(s == null || s === '' ? 'TBD' : s).replace(/[&<>"']/g, function(c) { return {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]; }); }
 
 function toast(msg, type) {
   const el = document.createElement('div');

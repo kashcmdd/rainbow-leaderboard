@@ -219,6 +219,10 @@ async function loadAdmin() {
   let openMatches = [];
   try { const mr = await fetch('/api/admin/matches?status=open&limit=100'); if (mr.ok) openMatches = await mr.json(); } catch {}
 
+  let claimRequests = [];
+  try { const cr = await fetch('/api/admin/claim-requests'); if (cr.ok) claimRequests = await cr.json(); } catch {}
+  window.IS_OWNER = !!stats.is_owner;
+
   let auditLog = [];
   try { const ar = await fetch('/api/admin/audit-log?limit=100'); if (ar.ok) auditLog = await ar.json(); } catch {}
 
@@ -243,7 +247,7 @@ async function loadAdmin() {
   renderAddPlayer();
   renderPlayerTable();
   renderAuditLog(auditLog);
-  renderPending(openMatches);
+  renderPending(openMatches, claimRequests);
   renderMatchesSection();
   loadAdminMatches();
   loadAdminSeasons();
@@ -547,30 +551,49 @@ function statusChip(status) {
   return `<span class="badge" style="color:${tone[0]};border-color:${tone[0]};background:${tone[1]}">${esc(status)}</span>`;
 }
 
-function renderPending(open) {
+function renderPending(open, claims) {
+  claims = claims || [];
   const tabCount = $('pendingTabCount');
-  if (tabCount) tabCount.textContent = open.length ? ` (${open.length})` : '';
+  const totalPending = open.length + claims.length;
+  if (tabCount) tabCount.textContent = totalPending ? ` (${totalPending})` : '';
   let html = `<div class="card p-5 mb-5 animate-slide-up" id="pendingSection"><h2 class="text-sm font-bold text-ink mb-1">Awaiting review</h2><p class="text-[10px] text-ink3 uppercase tracking-widest mb-4">Pending and disputed results. Confirm applies the result and its ELO.</p>`;
   if (!open.length) {
-    html += '<p class="py-6 text-center text-xs text-ink3">Nothing waiting — every reported result is settled.</p></div>';
-    $('adminContent').insertAdjacentHTML('beforeend', html);
-    return;
+    html += '<p class="py-6 text-center text-xs text-ink3">Nothing waiting — every reported result is settled.</p>';
+  } else {
+    html += '<div class="space-y-2">';
+    for (const m of open) {
+      html += `<div class="flex flex-col gap-2 border p-3 sm:flex-row sm:items-center sm:justify-between" style="border-color:var(--line);">
+        <div class="min-w-0">
+          <div class="flex flex-wrap items-center gap-2">${statusChip(m.status)}<span class="text-[13px] font-semibold text-ink">${esc(m.team_a_name)} ${m.score_a}–${m.score_b} ${esc(m.team_b_name)}</span><span class="micro">${esc(m.format)}</span></div>
+          <div class="micro mt-1">Reported by ${esc(m.reported_by_name || 'Unknown')} · ${new Date(m.played_at).toLocaleString()}${m.dispute_reason ? ' · "' + esc(m.dispute_reason) + '"' : ''}</div>
+        </div>
+        <div class="flex shrink-0 flex-wrap items-center gap-1.5">
+          <a href="/match/${m.id}" class="btn btn-sm" target="_blank" rel="noopener">View</a>
+          <button type="button" class="btn btn-pink btn-sm pending-confirm" data-id="${m.id}">Confirm</button>
+          <button type="button" class="btn btn-sm pending-remove" style="color:var(--loss);border-color:color-mix(in srgb, var(--loss) 35%, transparent);" data-id="${m.id}">Remove</button>
+        </div>
+      </div>`;
+    }
+    html += '</div>';
   }
-  html += '<div class="space-y-2">';
-  for (const m of open) {
-    html += `<div class="flex flex-col gap-2 border p-3 sm:flex-row sm:items-center sm:justify-between" style="border-color:var(--line);">
-      <div class="min-w-0">
-        <div class="flex flex-wrap items-center gap-2">${statusChip(m.status)}<span class="text-[13px] font-semibold text-ink">${esc(m.team_a_name)} ${m.score_a}–${m.score_b} ${esc(m.team_b_name)}</span><span class="micro">${esc(m.format)}</span></div>
-        <div class="micro mt-1">Reported by ${esc(m.reported_by_name || 'Unknown')} · ${new Date(m.played_at).toLocaleString()}${m.dispute_reason ? ' · "' + esc(m.dispute_reason) + '"' : ''}</div>
-      </div>
-      <div class="flex shrink-0 flex-wrap items-center gap-1.5">
-        <a href="/match/${m.id}" class="btn btn-sm" target="_blank" rel="noopener">View</a>
-        <button type="button" class="btn btn-pink btn-sm pending-confirm" data-id="${m.id}">Confirm</button>
-        <button type="button" class="btn btn-sm pending-remove" style="color:var(--loss);border-color:color-mix(in srgb, var(--loss) 35%, transparent);" data-id="${m.id}">Remove</button>
-      </div>
-    </div>`;
+  html += '</div>';
+  if (claims.length) {
+    html += `<div class="card p-5 mb-5 animate-slide-up" id="claimRequestsSection"><h2 class="text-sm font-bold text-ink mb-1">Claim requests</h2><p class="text-[10px] text-ink3 uppercase tracking-widest mb-4">Players asking to take over an unlinked profile. Approving moves their account onto that record.</p><div class="space-y-2">`;
+    for (const c of claims) {
+      html += `<div class="flex flex-col gap-2 border p-3 sm:flex-row sm:items-center sm:justify-between" style="border-color:var(--line);">
+        <div class="min-w-0">
+          <div class="text-[13px] font-semibold text-ink">${esc(c.discord_name)} → ${esc(c.player_name)}</div>
+          <div class="micro mt-1">Discord ${esc(c.discord_id)} · ${c.created_at ? new Date(c.created_at).toLocaleString() : ''}</div>
+        </div>
+        <div class="flex shrink-0 flex-wrap items-center gap-1.5">
+          <a href="/player/${c.player_id}" class="btn btn-sm" target="_blank" rel="noopener">Profile</a>
+          <button type="button" class="btn btn-pink btn-sm claim-approve" data-id="${c.id}">Approve</button>
+          <button type="button" class="btn btn-sm claim-reject" style="color:var(--loss);border-color:color-mix(in srgb, var(--loss) 35%, transparent);" data-id="${c.id}">Reject</button>
+        </div>
+      </div>`;
+    }
+    html += '</div></div>';
   }
-  html += '</div></div>';
   $('adminContent').insertAdjacentHTML('beforeend', html);
   document.querySelectorAll('#pendingSection .pending-confirm').forEach(btn => btn.addEventListener('click', async () => {
     btn.disabled = true;
@@ -583,6 +606,18 @@ function renderPending(open) {
     const r = await window.apiFetch('/api/admin/matches/' + btn.dataset.id, {method: 'DELETE'});
     if (r.ok) { toast('Match removed.', 'success'); location.reload(); }
     else { const e = await r.json().catch(() => ({})); toast(e.detail || 'Failed.', 'error'); }
+  }));
+  document.querySelectorAll('#claimRequestsSection .claim-approve').forEach(btn => btn.addEventListener('click', async () => {
+    btn.disabled = true;
+    const r = await window.apiFetch('/api/admin/claim-requests/' + btn.dataset.id + '/approve', {method: 'POST'});
+    if (r.ok) { toast('Claim approved.', 'success'); location.reload(); }
+    else { btn.disabled = false; const e = await r.json().catch(() => ({})); toast(e.detail || 'Failed.', 'error'); }
+  }));
+  document.querySelectorAll('#claimRequestsSection .claim-reject').forEach(btn => btn.addEventListener('click', async () => {
+    btn.disabled = true;
+    const r = await window.apiFetch('/api/admin/claim-requests/' + btn.dataset.id + '/reject', {method: 'POST'});
+    if (r.ok) { toast('Claim rejected.', 'success'); location.reload(); }
+    else { btn.disabled = false; const e = await r.json().catch(() => ({})); toast(e.detail || 'Failed.', 'error'); }
   }));
 }
 
@@ -760,7 +795,7 @@ function renderAuditLog(log) {
   const actions = [...new Set(log.map((e) => e.action))].sort();
   let html = `<div class="card p-5 mt-5 animate-slide-up" id="auditSection"><div class="flex items-center justify-between mb-1">
     <h2 class="text-sm font-bold text-ink">Audit Log</h2>
-    <button id="clearAuditBtn" class="btn btn-danger text-xs">Clear Log</button>
+    ${window.IS_OWNER ? '<button id="clearAuditBtn" class="btn btn-danger text-xs">Clear Log</button>' : ''}
   </div><p class="text-[10px] text-ink3 uppercase tracking-widest mb-4">All admin actions recorded</p>`;
   if (log.length) {
     html += `<div class="mb-3 flex flex-col gap-2 sm:flex-row">
@@ -1179,7 +1214,7 @@ function refreshTable() {
 function setupAdminTabs() {
   const groups = {
     overview: ['statsRow', 'distSection', 'mgmtSection', 'integritySection'],
-    pending: ['pendingSection'],
+    pending: ['pendingSection', 'claimRequestsSection'],
     players: ['addPlayerSection', 'bulkImportSection', 'playerTableCard'],
     matches: ['matchesSection'],
     tournaments: ['tournamentSection'],

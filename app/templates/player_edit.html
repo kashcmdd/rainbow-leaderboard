@@ -16,6 +16,7 @@
             <div><label class="field-label" for="edit-elo">ELO</label><input id="edit-elo" type="number" name="elo" class="field"></div>
             <div><label class="field-label" for="edit-wins">Wins</label><input id="edit-wins" type="number" name="wins" min="0" class="field"></div>
             <div><label class="field-label" for="edit-losses">Losses</label><input id="edit-losses" type="number" name="losses" min="0" class="field"></div>
+            <div><label class="field-label" for="edit-discord">Discord ID (link account)</label><input id="edit-discord" type="text" name="discord_id" class="field" placeholder="Optional"></div>
             <button type="submit" class="btn btn-pink w-full py-2.5">Save changes</button>
         </form>
         <div id="result" class="mt-4 hidden" role="status" aria-live="polite"></div>
@@ -24,7 +25,10 @@
 
 <script>
 async function loadPlayer() {
-    const res = await fetch('/api/players/{{ player_id }}');
+    const [res, adminRes] = await Promise.all([
+        fetch('/api/players/{{ player_id }}'),
+        fetch('/api/admin/players/{{ player_id }}'),
+    ]);
     const data = await res.json();
     document.getElementById('playerName').textContent = data.username;
     document.querySelector('[name="username"]').value = data.username;
@@ -32,6 +36,10 @@ async function loadPlayer() {
     document.querySelector('[name="elo"]').value = r.elo || 0;
     document.querySelector('[name="wins"]').value = r.wins || 0;
     document.querySelector('[name="losses"]').value = r.losses || 0;
+    if (adminRes.ok) {
+        const adminData = await adminRes.json();
+        document.querySelector('[name="discord_id"]').value = adminData.discord_id || '';
+    }
 }
 document.getElementById('editForm').addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -41,6 +49,7 @@ document.getElementById('editForm').addEventListener('submit', async (e) => {
     const elo = parseInt(fd.get('elo')); if (!isNaN(elo)) body.elo = elo;
     const wins = parseInt(fd.get('wins')); if (!isNaN(wins)) body.wins = wins;
     const losses = parseInt(fd.get('losses')); if (!isNaN(losses)) body.losses = losses;
+    body.discord_id = (fd.get('discord_id') || '').trim();
     const res = await window.apiFetch('/api/players/{{ player_id }}', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     const result = document.getElementById('result');
     result.classList.remove('hidden');

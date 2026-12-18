@@ -5,7 +5,7 @@ from pathlib import Path
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from fastapi import FastAPI, Request
 from fastapi.openapi.docs import get_redoc_html, get_swagger_ui_html
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import text
@@ -14,9 +14,13 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from app import __version__
 from app.config import settings
+from app.csrf import csrf_input
 from app.csrf import router as csrf_router
-from app.database import engine
+from app.database import async_session, engine
+from app.deps import player_for_discord_id
 from app.routers import activity, admin, auth, leaderboard, matches, og, pages, players, stats, teams, tournaments
+
+settings.validate_runtime()
 
 scheduler = AsyncIOScheduler()
 
@@ -229,7 +233,44 @@ templates.env.globals["site_name"] = settings.site_name
 templates.env.globals["public_base_url"] = settings.public_base_url
 templates.env.globals["dev_login_enabled"] = bool(settings.dev_login_discord_id)
 templates.env.globals["dev_login_username"] = settings.dev_login_username
+class BanMiddleware(BaseHTTPMiddleware):
+    """Revoke signed-in sessions as soon as the player is banned.
+
+    Session cookies are client-side and cannot be recalled, so every dynamic
+    request from a signed-in user checks the player row. Banned users lose the
+    session and receive 403 on API calls.
+    """
+
+    async def dispatch(self, request: Request, call_next):
+        path = request.url.path
+        if (
+            path.startswith("/static")
+            or path in ("/healthz",)
+            or path.startswith("/docs")
+            or path.startswith("/redoc")
+            or path.startswith("/openapi")
+            or path.startswith("/og/")
+            or path.startswith("/auth/")
+        ):
+            return await call_next(request)
+        user = request.session.get("user") if "session" in request.scope else None
+        if not user or not isinstance(user, dict):
+            return await call_next(request)
+        try:
+            async with async_session() as db:
+                player = await player_for_discord_id(db, user.get("id"))
+        except Exception:
+            return await call_next(request)
+        if player is not None and player.is_banned:
+            request.session.clear()
+            if path.startswith("/api/"):
+                return JSONResponse(status_code=403, content={"detail": "Your account has been banned"})
+            return RedirectResponse(url="/auth/login?error=banned", status_code=302)
+        return await call_next(request)
+
+
 # NOTE: Set COOKIE_SECURE=true behind TLS (reverse proxy or Coolify SSL)
+app.add_middleware(BanMiddleware)
 app.add_middleware(SessionMiddleware, secret_key=settings.secret_key, https_only=settings.cookie_secure)
 
 
@@ -289,5 +330,5 @@ app.include_router(activity.router)
 app.include_router(stats.router)
 app.include_router(csrf_router)
 
-# Make csrf_input available in all template environments
+templates.env.globals["csrf_input"] = csrf_input
 

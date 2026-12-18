@@ -9,7 +9,11 @@ env_path = Path(__file__).parent.parent / ".env.test"
 # Do not override a DATABASE_URL already present in the environment: CI points
 # at its own postgres service, while a local run falls back to .env.test.
 load_dotenv(env_path, override=False)
-os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://rainbow:g4F6McABJjaPBwYDMSTZXwHt05k@localhost:5432/rainbow_test")
+if not os.environ.get("DATABASE_URL"):
+    raise RuntimeError(
+        "DATABASE_URL is not set. Provide it in the environment or in .env.test "
+        "before running the test suite."
+    )
 # Tests run over http://test; Secure cookies would never be sent back.
 os.environ.setdefault("COOKIE_SECURE", "false")
 # CI has no .env; exercise the request-URL fallback for absolute meta links.
@@ -67,6 +71,12 @@ def _make_session_cookie(secret_key, session_data=MOCK_SESSION) -> str:
 
 @pytest_asyncio.fixture
 async def db_setup():
+    db_name = engine.url.database or ""
+    if not db_name.endswith("_test"):
+        raise RuntimeError(
+            f"Refusing to drop tables in database {db_name!r}; the test database "
+            "name must end with _test."
+        )
     await init_db()
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.drop_all)

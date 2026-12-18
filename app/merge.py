@@ -58,6 +58,15 @@ async def merge_players(db, target: Player, source: Player) -> None:
         t.wins = (t.wins or 0) + (s.wins or 0)
         t.losses = (t.losses or 0) + (s.losses or 0)
         t.matches_played = (t.matches_played or 0) + (s.matches_played or 0)
+        # Keep the source's history rows attached to the surviving rating;
+        # otherwise the FK cascade would delete them and matches scored on the
+        # source would no longer be reversible.
+        await db.execute(
+            sa_update(RatingHistory)
+            .where(RatingHistory.rating_id == s.id)
+            .values(rating_id=t.id, player_id=target.id)
+        )
+        await db.flush()
         await db.delete(s)
     await db.flush()
 

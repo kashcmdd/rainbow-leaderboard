@@ -35,14 +35,17 @@ Glicko-2 ratings, seasons, tournaments, confirmed match reporting, Rainbow Six m
 **Match integrity**
 - Player reports are `pending` until the opponent confirms; admins can confirm directly.
 - Disputes keep the result off the ladder until an admin resolves it.
-- Evidence link, duplicate guard, rate limiting and an audit log.
+- Only a player in the match (or an admin) can report, and only the opposing roster (or an admin) can confirm.
+- Evidence link (http/https), duplicate guard, rate limiting and an audit log.
+- Banned accounts lose their session immediately.
 - Optional map, side (attack/defense) and operator bans.
 
 **Competition**
 - Seasons with archived standings snapshots and champions. Closing a season resets 1v1 only.
 - Tournaments with seeded brackets, automatic winner advancement and a champion on the index.
-- Managed teams with a captain, roster editor and reuse of a named lineup across matches.
+- Managed teams with a captain and reuse of a named lineup across matches. Rosters can be edited before the first match; after that, create a new team.
 - Head-to-head records on every profile and a two-player compare page.
+- Standings only list accounts that have played a match; unplayed profiles stay reachable by URL.
 
 **Experience**
 - #1 spotlight, rank art for every tier, dark and light themes, responsive from 390px up.
@@ -50,9 +53,11 @@ Glicko-2 ratings, seasons, tournaments, confirmed match reporting, Rainbow Six m
 - CSV/JSON leaderboard export and an optional Discord webhook.
 
 **Admin**
-- Player management, ELO adjustments with reasons, match editing, notes, bulk CSV import.
-- Season and tournament control, audit log with filters.
+- Player management, ELO adjustments with reasons (recorded in rating history), match editing, notes, bulk CSV import.
+- Account claims: a player can request an unlinked profile from the profile page; an admin approves or rejects it from Pending. Admins can also link a Discord ID from the player edit page.
+- Season and tournament control, audit log with filters. Only `ADMIN_DISCORD_IDS` owners can clear the audit log.
 - Integrity checks for repeated pairings, one-sided records and reporter bursts.
+- **Reset Stats is destructive:** resetting a player deletes every match they played, which also removes those matches from opponents' records and reverses the points awarded to them.
 
 ## Stack
 
@@ -97,7 +102,7 @@ REQUIRE_MATCH_CONFIRMATION=true
 AUTO_CLOSE_SEASONS=false
 ```
 
-To make yourself an admin, either promote the player from the admin panel or set `ADMIN_DISCORD_IDS` to your Discord user ID.
+`SECRET_KEY` must be a real random value (for example `openssl rand -hex 32`); startup refuses empty, short or placeholder keys. `ADMIN_DISCORD_IDS` accepts comma-separated IDs or a JSON array (`123,456` or `["123","456"]`). To make yourself an admin, either promote the player from the admin panel or add your Discord user ID there.
 
 ### Local sign-in without Discord
 
@@ -107,14 +112,14 @@ For a local or tailnet test, set `DEV_LOGIN_DISCORD_ID` and open `/auth/dev`. Se
 
 ```bash
 python -m venv .venv
-.venv/bin/pip install -r requirements.txt
+.venv/bin/pip install -r requirements.txt -r requirements-dev.txt
 .venv/bin/pytest -q            # pytest suite (needs a local postgres)
 .venv/bin/ruff check .
 npm install
 npm run tw:build               # after template or input.css changes
 ```
 
-CI runs lint, the CSS drift check, `alembic upgrade head` and the test suite on every push.
+CI runs lint, the CSS drift check, `alembic upgrade head`, `alembic check` (migration/model drift) and the test suite on every push.
 
 ### Project layout
 

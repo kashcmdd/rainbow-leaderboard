@@ -1,4 +1,18 @@
+import json
+from urllib.parse import urlparse
+
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_PLACEHOLDER_SECRETS = {
+    "change-me",
+    "changeme",
+    "change-me-to-a-random-hex-string",
+    "secret",
+    "dev-secret",
+    "your-secret-key",
+    "replace-me",
+}
 
 
 class Settings(BaseSettings):
@@ -6,11 +20,9 @@ class Settings(BaseSettings):
     starting_elo: int = 500
     starting_rd: float = 350.0
     starting_volatility: float = 0.06
-    glicko_tau: float = 0.5
     provisional_rd: float = 200.0
     max_score_per_side: int = 20
     rating_floor: int = 0
-    margin_weight: float = 0.3
     site_name: str = "Vantage"
     cookie_secure: bool = False
     public_base_url: str = ""
@@ -21,7 +33,10 @@ class Settings(BaseSettings):
     discord_client_id: str = ""
     discord_client_secret: str = ""
     discord_redirect_uri: str = ""
-    admin_discord_ids: list[str] = []
+    # Accept either a JSON array or a comma-separated list in the environment.
+    # The union keeps pydantic-settings from JSON-decoding the raw env string
+    # before our validator runs.
+    admin_discord_ids: list[str] | str = []
     require_match_confirmation: bool = True
     auto_close_seasons: bool = False
     season_close_hour: int = 4
@@ -34,12 +49,42 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
+    @field_validator("admin_discord_ids", mode="before")
+    @classmethod
+    def _parse_admin_ids(cls, value):
+        if value is None:
+            return []
+        if isinstance(value, str):
+            raw = value.strip()
+            if not raw:
+                return []
+            if raw.startswith("["):
+                try:
+                    parsed = json.loads(raw)
+                except ValueError as exc:
+                    raise ValueError("ADMIN_DISCORD_IDS must be a JSON list or comma-separated ids") from exc
+                if not isinstance(parsed, list):
+                    raise ValueError("ADMIN_DISCORD_IDS must be a JSON list or comma-separated ids")
+                items = parsed
+            else:
+                items = raw.split(",")
+            return [str(item).strip() for item in items if str(item).strip()]
+        if isinstance(value, (list, tuple, set)):
+            return [str(item).strip() for item in value if str(item).strip()]
+        raise ValueError("ADMIN_DISCORD_IDS must be a JSON list or comma-separated ids")
+
+    def validate_runtime(self) -> None:
+        """Fail fast on configuration that would be insecure in production."""
+        key = (self.secret_key or "").strip()
+        if not key or len(key) < 16 or key.lower() in _PLACEHOLDER_SECRETS or "change-me" in key.lower() or "changeme" in key.lower():
+            raise RuntimeError(
+                "SECRET_KEY is missing or still a placeholder. Generate one with "
+                "`openssl rand -hex 32` and set it in the environment."
+            )
+        if self.public_base_url:
+            parsed = urlparse(self.public_base_url)
+            if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                raise RuntimeError("PUBLIC_BASE_URL must be an absolute http(s) URL")
+
 
 settings = Settings()
-
-if not settings.secret_key:
-    import warnings
-    warnings.warn("SECRET_KEY is empty! Set a SECRET_KEY in .env", stacklevel=2)
-if not settings.discord_redirect_uri:
-    import warnings
-    warnings.warn("DISCORD_REDIRECT_URI is empty! Set it in .env", stacklevel=2)

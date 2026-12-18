@@ -80,7 +80,7 @@
                 </button>
                 {% if request.session.get("user") %}
                     <a href="/profile" class="hidden text-xs font-medium text-ink2 transition-colors hover:text-ink sm:inline" title="Profile">{{ request.session.get("user").get("username") }}</a>
-                    <a href="/auth/logout" class="btn btn-sm hidden sm:inline-flex">Logout</a>
+                    <form method="post" action="/auth/logout" class="hidden sm:inline-flex">{{ csrf_input(request) | safe }}<button type="submit" class="btn btn-sm">Logout</button></form>
                 {% else %}
                     <a href="/auth/login" class="btn btn-pink btn-sm">Sign In</a>
                 {% endif %}
@@ -104,7 +104,7 @@
                     <a href="/admin" class="sheet-link{% if path == '/admin' %} is-active{% endif %}">Admin panel</a>
                 {% endif %}
                 <a href="/profile" class="sheet-link{% if path == '/profile' %} is-active{% endif %}">{{ request.session.get("user").get("username") }}</a>
-                <a href="/auth/logout" class="sheet-link">Logout</a>
+                <form method="post" action="/auth/logout">{{ csrf_input(request) | safe }}<button type="submit" class="sheet-link">Logout</button></form>
             {% else %}
                 <a href="/auth/login" class="sheet-link">Sign in</a>
             {% endif %}
@@ -137,10 +137,10 @@
         return csrfToken;
     };
     window.esc = function(s) {
-        var d = document.createElement('div');
-        d.textContent = s == null ? '' : String(s);
-        return d.innerHTML;
-    };
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function(c) {
+        return {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c];
+    });
+};
     window.apiFetch = function(url, opts = {}) {
         const token = csrfToken;
         if (token) {

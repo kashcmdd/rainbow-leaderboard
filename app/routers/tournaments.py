@@ -23,7 +23,9 @@ from app.models import (
     TournamentParticipant,
 )
 from app.ranks import get_rank, recalculate_top_positions
+from app.ratelimit import rate_limit
 from app.routers.matches import _apply_result, _validate_scores, reverse_match_result
+from app.schemas import is_valid_format
 
 router = APIRouter(prefix="/api/tournaments", tags=["tournaments"])
 
@@ -206,11 +208,13 @@ async def get_tournament(tournament_id: uuid.UUID, db: AsyncSession = Depends(ge
 
 
 @router.post("")
-async def create_tournament(body: dict, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect)):
+async def create_tournament(body: dict, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect), _rl: None = Depends(rate_limit(120, 60))):
     name = body.get("name", "").strip()
     fmt = body.get("format", "1v1")
     if not name:
         raise HTTPException(status_code=400, detail="Name is required")
+    if not is_valid_format(fmt):
+        raise HTTPException(status_code=400, detail="format must be 1v1 through 5v5")
 
     t = Tournament(name=name, format=fmt)
     db.add(t)
@@ -221,7 +225,7 @@ async def create_tournament(body: dict, db: AsyncSession = Depends(get_db), admi
 
 
 @router.post("/{tournament_id}/add-players")
-async def add_tournament_players(tournament_id: uuid.UUID, body: dict, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect)):
+async def add_tournament_players(tournament_id: uuid.UUID, body: dict, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect), _rl: None = Depends(rate_limit(120, 60))):
     tid = tournament_id
     t = await db.get(Tournament, tid)
     if not t:
@@ -253,7 +257,7 @@ async def add_tournament_players(tournament_id: uuid.UUID, body: dict, db: Async
 
 
 @router.post("/{tournament_id}/start")
-async def start_tournament(tournament_id: uuid.UUID, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect)):
+async def start_tournament(tournament_id: uuid.UUID, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect), _rl: None = Depends(rate_limit(120, 60))):
     tid = tournament_id
     t = await db.get(Tournament, tid)
     if not t:
@@ -311,19 +315,18 @@ async def start_tournament(tournament_id: uuid.UUID, db: AsyncSession = Depends(
 
     # Round 1 matches — handle byes (auto-advance if opponent is None)
     round_matches = {}  # (round, position) -> match
-    bye_advances = {}   # player -> (next_round, next_position, side)
+    bye_advances = []   # (from_round, from_position, player, side)
     for pos, (s1, s2) in enumerate(round1_matches):
         if s1 is None and s2 is None:
             continue
         p1 = seed_map.get(s1) if s1 else None
         p2 = seed_map.get(s2) if s2 else None
         if not p1 or not p2:
-            # Bye — auto-advance the player who has an opponent
+            # Bye — auto-advance the player who has no opponent. Feeder slots
+            # 2p and 2p+1 feed team_a and team_b of next-round match p.
             advancing_player = p1 or p2
-            target_round = 1
-            target_pos = pos
-            side = "a" if p1 else "b"
-            bye_advances[(target_round, target_pos)] = (advancing_player, side)
+            side = "a" if pos % 2 == 0 else "b"
+            bye_advances.append((1, pos, advancing_player, side))
             continue
 
         team_a = make_team()
@@ -374,9 +377,8 @@ async def start_tournament(tournament_id: uuid.UUID, db: AsyncSession = Depends(
     t.status = "active"
 
     # Auto-advance bye winners to the next round
-    for (rnd, pos), (player, side) in bye_advances.items():
-        next_pos = pos // 2
-        next_match = round_matches.get((rnd + 1, next_pos))
+    for rnd, pos, player, side in bye_advances:
+        next_match = round_matches.get((rnd + 1, pos // 2))
         if next_match:
             target_team_id = next_match.team_a_id if side == "a" else next_match.team_b_id
             db.add(TeamMember(team_id=target_team_id, player_id=player.player_id))
@@ -387,7 +389,7 @@ async def start_tournament(tournament_id: uuid.UUID, db: AsyncSession = Depends(
 
 
 @router.post("/{tournament_id}/report-match")
-async def report_tournament_match(tournament_id: uuid.UUID, body: dict, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect)):
+async def report_tournament_match(tournament_id: uuid.UUID, body: dict, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect), _rl: None = Depends(rate_limit(120, 60))):
     tid = tournament_id
     t = await db.get(Tournament, tid)
     if not t:
@@ -480,7 +482,7 @@ async def report_tournament_match(tournament_id: uuid.UUID, body: dict, db: Asyn
 
 
 @router.post("/{tournament_id}/reopen")
-async def reopen_tournament(tournament_id: uuid.UUID, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect)):
+async def reopen_tournament(tournament_id: uuid.UUID, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect), _rl: None = Depends(rate_limit(120, 60))):
     t = await db.get(Tournament, tournament_id)
     if not t:
         raise HTTPException(status_code=404, detail="Tournament not found")
@@ -493,7 +495,7 @@ async def reopen_tournament(tournament_id: uuid.UUID, db: AsyncSession = Depends
 
 
 @router.post("/{tournament_id}/complete")
-async def complete_tournament(tournament_id: uuid.UUID, body: dict, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect)):
+async def complete_tournament(tournament_id: uuid.UUID, body: dict, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect), _rl: None = Depends(rate_limit(120, 60))):
     tid = tournament_id
     t = await db.get(Tournament, tid)
     if not t:
@@ -535,7 +537,7 @@ async def complete_tournament(tournament_id: uuid.UUID, body: dict, db: AsyncSes
 
 
 @router.delete("/{tournament_id}")
-async def delete_tournament(tournament_id: uuid.UUID, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect)):
+async def delete_tournament(tournament_id: uuid.UUID, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect), _rl: None = Depends(rate_limit(120, 60))):
     tid = tournament_id
     t = await db.get(Tournament, tid)
     if not t:

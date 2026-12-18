@@ -1,6 +1,8 @@
 from typing import Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from app.schemas import is_valid_username
 
 
 class PlayerUpdate(BaseModel):
@@ -9,6 +11,14 @@ class PlayerUpdate(BaseModel):
     wins: Optional[int] = Field(None, ge=0)
     losses: Optional[int] = Field(None, ge=0)
     discord_id: Optional[str] = None
+
+    @field_validator("username")
+    @classmethod
+    def _valid_username(cls, value: Optional[str]) -> Optional[str]:
+        if value is not None and not is_valid_username(value):
+            raise ValueError("username must be 2-64 letters, digits, _ . - and spaces")
+        return value
+
 
 
 class NotesUpdate(BaseModel):

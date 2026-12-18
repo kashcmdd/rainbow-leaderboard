@@ -1,18 +1,21 @@
 #!/bin/bash
+# Manual on-demand Vantage database dump. Scheduled snapshots are handled by
+# the homelab backup timer; this script is for ad-hoc local dumps.
+set -euo pipefail
 
-BACKUP_DIR="/home/riley/docker/rainbow-leaderboard/backups"
+BACKUP_DIR="${VANTAGE_BACKUP_DIR:-/home/riley/backups/vantage-manual}"
+CONTAINER="${VANTAGE_DB_CONTAINER:-vantage-db}"
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
-BACKUP_FILE="$BACKUP_DIR/rainbow_$TIMESTAMP.sql"
+BACKUP_FILE="$BACKUP_DIR/vantage_$TIMESTAMP.dump"
 
-if docker exec rainbow-leaderboard-db pg_dump -U rainbow rainbow > "$BACKUP_FILE"; then
-    gzip "$BACKUP_FILE"
-    logger -t rainbow-backup "Backup succeeded: rainbow_$TIMESTAMP.sql.gz"
+mkdir -p "$BACKUP_DIR"
+if docker exec "$CONTAINER" pg_dump -U rainbow -d rainbow -Fc > "$BACKUP_FILE"; then
+    chmod 600 "$BACKUP_FILE"
+    logger -t vantage-backup "Backup succeeded: vantage_$TIMESTAMP.dump"
 else
     rm -f "$BACKUP_FILE"
-    logger -t rainbow-backup "Backup FAILED"
+    logger -t vantage-backup "Backup FAILED"
     exit 1
 fi
 
-ls -1t "$BACKUP_DIR"/*.sql.gz 2>/dev/null | tail -n +15 | xargs -r rm --
-
-
+ls -1t "$BACKUP_DIR"/*.dump 2>/dev/null | tail -n +8 | xargs -r rm --

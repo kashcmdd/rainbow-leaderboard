@@ -8,9 +8,11 @@ from PIL import Image, ImageDraw, ImageFont
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
+from starlette.concurrency import run_in_threadpool
 
 from app.database import get_db
 from app.models import Match, Team, TeamMember
+from app.ratelimit import rate_limit
 
 router = APIRouter(prefix="/og", tags=["og"])
 
@@ -49,23 +51,7 @@ def _team_name(team: Team) -> str:
     return " + ".join(names) if names else "TBD"
 
 
-@router.get("/match/{match_id}.png")
-async def match_card(match_id: str, db: AsyncSession = Depends(get_db)):
-    try:
-        mid = uuid.UUID(match_id)
-    except ValueError:
-        raise HTTPException(status_code=404, detail="Match not found") from None
-    match = (await db.execute(
-        select(Match)
-        .options(
-            selectinload(Match.team_a).selectinload(Team.members).selectinload(TeamMember.player),
-            selectinload(Match.team_b).selectinload(Team.members).selectinload(TeamMember.player),
-        )
-        .where(Match.id == mid)
-    )).scalar_one_or_none()
-    if not match:
-        raise HTTPException(status_code=404, detail="Match not found")
-
+def _render_match_card(data: dict) -> bytes:
     img = Image.new("RGB", (WIDTH, HEIGHT), BG)
     draw = ImageDraw.Draw(img)
     for x in range(0, WIDTH, 48):
@@ -81,46 +67,88 @@ async def match_card(match_id: str, db: AsyncSession = Depends(get_db)):
     small = _font("DejaVuSansMono.ttf", 20)
 
     draw.text((72, 56), "VANTAGE", font=bold, fill=INK)
-    played = match.played_at.astimezone().strftime("%d %b %Y") if isinstance(match.played_at, datetime) else ""
-    draw.text((72, 118), f"{match.format.upper()}  ·  {played}".strip(" ·"), font=mono, fill=INK3)
+    played = data.get("played", "")
+    draw.text((72, 118), f"{data['format'].upper()}  ·  {played}".strip(" ·"), font=mono, fill=INK3)
 
-    a_name = _team_name(match.team_a)
-    b_name = _team_name(match.team_b)
-    decided = match.status == "confirmed" and match.winner_team_id is not None
-    a_won = match.winner_team_id == match.team_a_id
+    a_name = data["team_a_name"]
+    b_name = data["team_b_name"]
+    decided = data["decided"]
+    a_won = data["a_won"]
     a_color = WIN if decided and a_won else INK if decided else INK2
     b_color = WIN if decided and not a_won else INK if decided else INK2
 
     draw.text((72, 250), _fit(draw, a_name, name_font, 760), font=name_font, fill=a_color)
     draw.text((72, 330), _fit(draw, b_name, name_font, 760), font=name_font, fill=b_color)
 
-    score = f"{match.score_a} : {match.score_b}"
+    score = f"{data['score_a']} : {data['score_b']}"
     draw.text((WIDTH - 72, 250), score, font=score_font, fill=INK, anchor="ra")
 
     if decided:
         draw.text((WIDTH - 72, 390), "WIN" if a_won else "LOSS", font=mono, fill=WIN, anchor="ra")
-        swing = abs(match.elo_delta_a or 0) + abs(match.elo_delta_b or 0)
+        swing = abs(data.get("elo_delta_a") or 0) + abs(data.get("elo_delta_b") or 0)
         draw.text((WIDTH - 72, 424), f"{swing} ELO swing", font=small, fill=INK3, anchor="ra")
     else:
-        draw.text((WIDTH - 72, 390), match.status.upper(), font=mono, fill=SIGNAL, anchor="ra")
+        draw.text((WIDTH - 72, 390), data["status"].upper(), font=mono, fill=SIGNAL, anchor="ra")
 
     details = []
-    if match.map_name:
-        details.append(match.map_name)
-    if match.side_a:
-        details.append(f"{match.side_a} side")
-    if match.operator_bans:
+    if data.get("map_name"):
+        details.append(data["map_name"])
+    if data.get("side_a"):
+        details.append(f"{data['side_a']} side")
+    if data.get("operator_bans"):
         details.append("Bans")
     if details:
         draw.text((72, 444), "  ·  ".join(details), font=mono, fill=INK2)
 
-    draw.text((72, HEIGHT - 64), f"Match {str(match.id)[:8]}", font=small, fill=INK3)
+    draw.text((72, HEIGHT - 64), f"Match {data['id'][:8]}", font=small, fill=INK3)
     draw.text((WIDTH - 72, HEIGHT - 64), "Vantage ladder", font=small, fill=INK3, anchor="ra")
 
     out = io.BytesIO()
     img.save(out, format="PNG", optimize=True)
+    return out.getvalue()
+
+
+@router.get("/match/{match_id}.png")
+async def match_card(
+    match_id: str,
+    db: AsyncSession = Depends(get_db),
+    _rl: None = Depends(rate_limit(60, 60)),
+):
+    try:
+        mid = uuid.UUID(match_id)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Match not found") from None
+    match = (await db.execute(
+        select(Match)
+        .options(
+            selectinload(Match.team_a).selectinload(Team.members).selectinload(TeamMember.player),
+            selectinload(Match.team_b).selectinload(Team.members).selectinload(TeamMember.player),
+        )
+        .where(Match.id == mid)
+    )).scalar_one_or_none()
+    if not match:
+        raise HTTPException(status_code=404, detail="Match not found")
+
+    data = {
+        "id": str(match.id),
+        "format": match.format,
+        "played": match.played_at.astimezone().strftime("%d %b %Y") if isinstance(match.played_at, datetime) else "",
+        "team_a_name": _team_name(match.team_a),
+        "team_b_name": _team_name(match.team_b),
+        "decided": match.status == "confirmed" and match.winner_team_id is not None,
+        "a_won": match.winner_team_id == match.team_a_id,
+        "score_a": match.score_a,
+        "score_b": match.score_b,
+        "status": match.status,
+        "elo_delta_a": match.elo_delta_a,
+        "elo_delta_b": match.elo_delta_b,
+        "map_name": match.map_name,
+        "side_a": match.side_a,
+        "operator_bans": bool(match.operator_bans),
+    }
+    png = await run_in_threadpool(_render_match_card, data)
     return Response(
-        content=out.getvalue(),
+        content=png,
         media_type="image/png",
         headers={"Cache-Control": "public, max-age=600"},
     )

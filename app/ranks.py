@@ -75,9 +75,12 @@ async def recalculate_top_positions(db, format: str = "1v1"):
     )
     ratings = result.scalars().all()
 
-    # Separate eligible (Champion+) and non-eligible
-    eligible = [r for r in ratings if r.elo >= TOP_RANK_MIN_ELO]
-    non_eligible = [r for r in ratings if r.elo < TOP_RANK_MIN_ELO]
+    # Separate eligible (Champion+ with at least one match) and non-eligible
+    eligible = [
+        r for r in ratings
+        if r.elo >= TOP_RANK_MIN_ELO and (r.matches_played or 0) > 0
+    ]
+    eligible_ids = {r.id for r in eligible}
 
     def sort_key(r):
         pos = r.top_position if r.top_position is not None else 999
@@ -86,8 +89,9 @@ async def recalculate_top_positions(db, format: str = "1v1"):
     eligible.sort(key=sort_key)
 
     # Clear top positions for non-eligible players
-    for r in non_eligible:
-        r.top_position = None
+    for r in ratings:
+        if r.id not in eligible_ids:
+            r.top_position = None
 
     # Assign top 1-10 among eligible players only
     for i, r in enumerate(eligible):

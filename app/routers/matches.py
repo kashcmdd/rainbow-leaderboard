@@ -18,7 +18,7 @@ from app.deps import player_for_discord_id, user_is_admin
 from app.models import Match, Player, Rating, RatingHistory, Team, TeamMember
 from app.ranks import recalculate_top_positions
 from app.ratelimit import rate_limit
-from app.schemas import MatchDetail, MatchOut, MatchReport
+from app.schemas import MatchDetail, MatchOut, MatchReport, is_valid_format, is_valid_username
 
 router = APIRouter(prefix="/api/matches", tags=["matches"])
 logger = logging.getLogger(__name__)
@@ -38,6 +38,8 @@ async def _resolve_players(db: AsyncSession, ids: list[str], names: list[str], c
         if not p:
             if not create:
                 raise HTTPException(status_code=404, detail=f"Player '{name}' not found")
+            if not is_valid_username(name):
+                raise HTTPException(status_code=400, detail=f"Invalid username: {name!r}")
             # A name typed into the report form is just a roster entry. It must
             # not inherit the reporter's Discord id: several players would then
             # share one account and every discord_id lookup would be ambiguous.
@@ -157,7 +159,6 @@ async def _compute_updates(
                 opponent_avg,
                 opponent_rd,
                 1.0 if won else 0.0,
-                settings.glicko_tau,
             )
             out[pid] = (
                 max(new_rating, settings.rating_floor),
@@ -209,16 +210,25 @@ async def _find_duplicate(
 
 async def _find_or_create_team(db: AsyncSession, format: str, players: list[Player]) -> Team:
     """Reuse the team row for an identical roster so team ratings accumulate."""
-    player_ids = {str(p.id) for p in players}
+    player_ids = {p.id for p in players}
+    anchor_player = players[0]
+    # Only teams containing one of the players can match this roster; that
+    # keeps the lookup from loading every team in the format.
     existing = (await db.execute(
         select(Team)
         .options(selectinload(Team.members))
-        .where(Team.format == format, Team.is_active.is_(True))
+        .join(TeamMember, TeamMember.team_id == Team.id)
+        .where(
+            Team.format == format,
+            Team.is_active.is_(True),
+            TeamMember.player_id == anchor_player.id,
+        )
+        .distinct()
     )).scalars().all()
     # Prefer a named, managed team over an unnamed shell with the same roster.
     existing.sort(key=lambda t: t.name is None)
     for team in existing:
-        if {str(m.player_id) for m in team.members} == player_ids:
+        if {m.player_id for m in team.members} == player_ids:
             return team
     team = Team(format=format)
     db.add(team)
@@ -262,7 +272,6 @@ async def _update_team_ratings(
             opponent.elo,
             opponent.rd or glicko2.DEFAULT_RD,
             1.0 if won else 0.0,
-            settings.glicko_tau,
         )
         rating.elo = max(round(new_rating), settings.rating_floor)
         rating.rd = new_rd
@@ -293,7 +302,7 @@ async def _notify_discord(message: str) -> None:
         return
     try:
         async with httpx.AsyncClient(timeout=10) as client:
-            await client.post(url, json={"content": message})
+            await client.post(url, json={"content": message, "allowed_mentions": {"parse": []}})
     except Exception:
         logger.warning("Discord webhook failed", exc_info=True)
 
@@ -381,7 +390,8 @@ async def report_match(
 
     reporter_did = session_user["id"]
     # Players pick from the existing roster; only admins may add new names.
-    allow_create = await user_is_admin(db, session_user)
+    trusted = await user_is_admin(db, session_user)
+    allow_create = trusted
     team_a_players = await _resolve_players(
         db, [str(p) for p in body.team_a_player_ids], body.team_a_player_names, create=allow_create,
     )
@@ -390,6 +400,13 @@ async def report_match(
     )
     _validate_scores(body.score_a, body.score_b)
     _validate_teams(body.format, team_a_players, team_b_players)
+    if not trusted:
+        participant_ids = {p.id for p in team_a_players + team_b_players}
+        if reporter_player is None or reporter_player.id not in participant_ids:
+            raise HTTPException(
+                status_code=403,
+                detail="Only a player in this match or an admin can report it",
+            )
 
     duplicate = await _find_duplicate(
         db, body.format,
@@ -406,7 +423,6 @@ async def report_match(
     team_b = await _find_or_create_team(db, body.format, team_b_players)
 
     # Admin reports are trusted; player reports wait for the opponent.
-    trusted = await user_is_admin(db, session_user)
     pending = settings.require_match_confirmation and not trusted
     now = datetime.now(timezone.utc)
     match = Match(
@@ -443,32 +459,6 @@ async def report_match(
     if not pending and body.format == "1v1":
         await recalculate_top_positions(db)
         await db.commit()
-
-    # Tournament bracket advancement
-    if match.tournament_id and match.winner_team_id:
-        next_round = (match.bracket_round or 1) + 1
-        next_pos = (match.bracket_position or 0) // 2
-
-        existing = await db.execute(
-            select(Match).where(
-                Match.tournament_id == match.tournament_id,
-                Match.bracket_round == next_round,
-                Match.bracket_position == next_pos,
-            )
-        )
-        next_match = existing.scalar_one_or_none()
-
-        if next_match:
-            winner_members = await db.execute(
-                select(Player).join(TeamMember).where(TeamMember.team_id == match.winner_team_id)
-            )
-            winner_player_ids = [wp.id for wp in winner_members.scalars().all()]
-
-            # Even bracket_position goes to team_a, odd goes to team_b
-            target_team_id = next_match.team_a_id if (match.bracket_position or 0) % 2 == 0 else next_match.team_b_id
-            for pid in winner_player_ids:
-                db.add(TeamMember(team_id=target_team_id, player_id=pid))
-            await db.commit()
 
     if not pending and settings.discord_webhook_url:
         winners = " + ".join(p.username for p in winner_players)
@@ -508,6 +498,11 @@ def _members(team: Team) -> set[str]:
     return {str(m.player_id) for m in team.members}
 
 
+def _ensure_not_banned(player: Player | None, is_admin: bool) -> None:
+    if player is not None and player.is_banned and not is_admin:
+        raise HTTPException(status_code=403, detail="Your account is banned")
+
+
 def _side_of(match: Match, player_id: str) -> Optional[str]:
     if player_id in _members(match.team_a):
         return "a"
@@ -529,6 +524,8 @@ async def _recompute_streak(db: AsyncSession, rating_id) -> None:
     sign = 0
     count = 0
     for row in rows:
+        if row.match_id is None:
+            continue
         delta = (row.elo_after or 0) - (row.elo_before or 0)
         if delta == 0:
             continue
@@ -548,7 +545,8 @@ async def reverse_match_result(db: AsyncSession, match: Match) -> bool:
     Every applied match has one RatingHistory row per rating, so the exact
     swing is recoverable. Ratings that moved after this match are adjusted by
     the same delta, which keeps totals consistent even though Glicko-2 itself
-    is not invertible.
+    is not invertible. Win/loss counters follow the match's winner rather than
+    the delta sign, because a floor clamp can legitimately produce a 0 delta.
     """
     if match.status != "confirmed":
         return False
@@ -557,6 +555,14 @@ async def reverse_match_result(db: AsyncSession, match: Match) -> bool:
     )).scalars().all()
     if not rows:
         return False
+    winner_team_id = match.winner_team_id
+    winning_player_ids = set()
+    if winner_team_id:
+        winning_player_ids = {
+            str(pid) for pid in (await db.execute(
+                select(TeamMember.player_id).where(TeamMember.team_id == winner_team_id)
+            )).scalars().all()
+        }
     now = datetime.now(timezone.utc)
     touched = []
     for row in rows:
@@ -566,9 +572,15 @@ async def reverse_match_result(db: AsyncSession, match: Match) -> bool:
         delta = (row.elo_after or 0) - (row.elo_before or 0)
         rating.elo = max((rating.elo or 0) - delta, settings.rating_floor)
         rating.matches_played = max((rating.matches_played or 0) - 1, 0)
-        if delta > 0:
+        if rating.team_id is not None:
+            won = rating.team_id == winner_team_id
+        elif rating.player_id is not None:
+            won = str(rating.player_id) in winning_player_ids
+        else:
+            won = delta > 0
+        if won:
             rating.wins = max((rating.wins or 0) - 1, 0)
-        elif delta < 0:
+        else:
             rating.losses = max((rating.losses or 0) - 1, 0)
         rating.last_updated = now
         touched.append(rating.id)
@@ -587,6 +599,7 @@ async def confirm_match(
     background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
     _csrf: None = Depends(csrf_protect),
+    _rl: None = Depends(rate_limit(60, 60)),
 ):
     session_user = request.session.get("user")
     if not session_user:
@@ -598,15 +611,21 @@ async def confirm_match(
             selectinload(Match.team_b).selectinload(Team.members).selectinload(TeamMember.player),
         )
         .where(Match.id == match_id)
+        .with_for_update()
     )).scalar_one_or_none()
     if not match:
         raise HTTPException(status_code=404, detail="Match not found")
     if match.status == "confirmed":
-        return {"status": "confirmed", "elo_deltas": {"winner_delta": match.elo_delta_a, "loser_delta": match.elo_delta_b}}
+        winner_existing = "a" if match.winner_team_id == match.team_a_id else "b"
+        return {"status": "confirmed", "elo_deltas": {
+            "winner_delta": match.elo_delta_a if winner_existing == "a" else match.elo_delta_b,
+            "loser_delta": match.elo_delta_b if winner_existing == "a" else match.elo_delta_a,
+        }}
     if match.status not in ("pending", "disputed"):
         raise HTTPException(status_code=400, detail="This match cannot be confirmed")
 
     player, is_admin = await _viewer(db, request)
+    _ensure_not_banned(player, is_admin)
     is_participant = bool(player) and str(player.id) in (_members(match.team_a) | _members(match.team_b))
     if not (is_admin or is_participant):
         raise HTTPException(status_code=403, detail="Only the players or an admin can confirm")
@@ -615,15 +634,16 @@ async def confirm_match(
     if not is_admin:
         if match.reported_by == session_user["id"]:
             raise HTTPException(status_code=400, detail="Wait for your opponent to confirm")
-        # A teammate of the reporter has not seen the other side of the match;
-        # only the opposing roster can confirm a result.
+        # Only the opposing roster can confirm a result. The reporter must be
+        # on one of the two teams; without a known reporter side there is no
+        # one to confirm against, so require an admin.
         reporter_player = (
             await player_for_discord_id(db, match.reported_by) if match.reported_by else None
         )
-        if reporter_player is not None:
-            reporter_side = _side_of(match, str(reporter_player.id))
-            if reporter_side is not None and _side_of(match, str(player.id)) == reporter_side:
-                raise HTTPException(status_code=403, detail="Only the opposing team can confirm this result")
+        reporter_side = _side_of(match, str(reporter_player.id)) if reporter_player else None
+        my_side = _side_of(match, str(player.id)) if player else None
+        if reporter_side is None or my_side is None or reporter_side == my_side:
+            raise HTTPException(status_code=403, detail="Only the opposing team can confirm this result")
 
     team_a_players = [m.player for m in match.team_a.members if m.player]
     team_b_players = [m.player for m in match.team_b.members if m.player]
@@ -665,6 +685,7 @@ async def dispute_match(
     body: dict | None = None,
     db: AsyncSession = Depends(get_db),
     _csrf: None = Depends(csrf_protect),
+    _rl: None = Depends(rate_limit(60, 60)),
 ):
     session_user = request.session.get("user")
     if not session_user:
@@ -673,11 +694,13 @@ async def dispute_match(
         select(Match)
         .options(selectinload(Match.team_a).selectinload(Team.members), selectinload(Match.team_b).selectinload(Team.members))
         .where(Match.id == match_id)
+        .with_for_update()
     )).scalar_one_or_none()
     if not match:
         raise HTTPException(status_code=404, detail="Match not found")
 
     player, is_admin = await _viewer(db, request)
+    _ensure_not_banned(player, is_admin)
     is_participant = bool(player) and str(player.id) in (_members(match.team_a) | _members(match.team_b))
     if not (is_admin or is_participant):
         raise HTTPException(status_code=403, detail="Only the players or an admin can dispute")
@@ -685,13 +708,19 @@ async def dispute_match(
         raise HTTPException(status_code=403, detail="An admin must reopen a confirmed match")
 
     reason = (body or {}).get("reason") if isinstance(body, dict) else None
-    if match.status == "confirmed":
+    if not isinstance(reason, str):
+        reason = None
+    was_confirmed = match.status == "confirmed"
+    if was_confirmed:
         # Reopening a scored match must take its result back off the ladder,
         # otherwise re-confirming applies the same match a second time.
         await reverse_match_result(db, match)
     match.status = "disputed"
     match.dispute_reason = (reason or "").strip()[:500] or None
     await db.commit()
+    if was_confirmed and match.format == "1v1":
+        await recalculate_top_positions(db)
+        await db.commit()
     return {"status": "disputed"}
 
 @router.post("/preview")
@@ -706,6 +735,8 @@ async def preview_match(
     session_user = request.session.get("user")
     if not session_user:
         raise HTTPException(status_code=401, detail="Not logged in")
+    preview_player = await player_for_discord_id(db, session_user["id"])
+    _ensure_not_banned(preview_player, await user_is_admin(db, session_user))
 
     winner = body.infer_winner()
     if winner is None:
@@ -753,6 +784,8 @@ async def list_matches(
     opponent_id: Optional[str] = Query(None),
     db: AsyncSession = Depends(get_db),
 ):
+    if format and not is_valid_format(format):
+        raise HTTPException(status_code=400, detail="format must be 1v1 through 5v5")
     q = select(Match).options(
         selectinload(Match.team_a).selectinload(Team.members).selectinload(TeamMember.player),
         selectinload(Match.team_b).selectinload(Team.members).selectinload(TeamMember.player),
@@ -910,19 +943,24 @@ async def get_match(match_id: uuid.UUID, request: Request, db: AsyncSession = De
     if session_user:
         player = await player_for_discord_id(db, session_user["id"])
     is_admin = await user_is_admin(db, session_user)
+    banned = bool(player and player.is_banned and not is_admin)
     is_participant = bool(player) and str(player.id) in (_members(match.team_a) | _members(match.team_b))
-    can_confirm = match.status in ("pending", "disputed") and (is_admin or (is_participant and match.reported_by != (session_user or {}).get("id")))
+    can_confirm = (
+        not banned
+        and match.status in ("pending", "disputed")
+        and (is_admin or (is_participant and match.reported_by != (session_user or {}).get("id")))
+    )
     if match.status == "disputed" and not is_admin:
         can_confirm = False
     if can_confirm and not is_admin and player:
         reporter_player = (
             await player_for_discord_id(db, match.reported_by) if match.reported_by else None
         )
-        if reporter_player is not None:
-            reporter_side = _side_of(match, str(reporter_player.id))
-            if reporter_side is not None and _side_of(match, str(player.id)) == reporter_side:
-                can_confirm = False
-    can_dispute = match.status in ("pending", "confirmed") and (is_admin or is_participant)
+        reporter_side = _side_of(match, str(reporter_player.id)) if reporter_player else None
+        my_side = _side_of(match, str(player.id))
+        if reporter_side is None or my_side is None or reporter_side == my_side:
+            can_confirm = False
+    can_dispute = not banned and match.status in ("pending", "confirmed") and (is_admin or is_participant)
 
     try:
         bans = json.loads(match.operator_bans) if match.operator_bans else []

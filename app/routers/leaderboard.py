@@ -1,3 +1,5 @@
+import csv
+import io
 import json
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -12,7 +14,7 @@ from app.config import settings
 from app.database import get_db
 from app.models import Player, Rating, RatingHistory, Season, SeasonSnapshot, Team, TeamMember
 from app.ranks import RANKS, TOP_RANK_MIN_ELO, get_rank
-from app.schemas import LeaderboardEntry
+from app.schemas import LeaderboardEntry, is_valid_format
 
 router = APIRouter(prefix="/api/leaderboard", tags=["leaderboard"])
 
@@ -24,17 +26,17 @@ async def _recent_signals(db: AsyncSession, rating_ids: list) -> dict:
     cutoff = datetime.now(timezone.utc) - timedelta(days=7)
     rows = (await db.execute(
         select(RatingHistory.rating_id, RatingHistory.elo_before,
-               RatingHistory.elo_after, RatingHistory.changed_at)
+               RatingHistory.elo_after, RatingHistory.match_id)
         .where(
             RatingHistory.rating_id.in_(rating_ids),
             RatingHistory.changed_at >= cutoff,
         )
         .order_by(desc(RatingHistory.changed_at))
     )).all()
-    for rating_id, before, after, _changed in rows:
+    for rating_id, before, after, match_id in rows:
         delta = after - before
         bucket = history_map.setdefault(rating_id, {"form": [], "movement": 0})
-        if delta != 0 and len(bucket["form"]) < 5:
+        if match_id is not None and delta != 0 and len(bucket["form"]) < 5:
             bucket["form"].append("W" if delta > 0 else "L")
         bucket["movement"] += delta
     return history_map
@@ -49,6 +51,8 @@ async def get_leaderboard(
     season: str = Query(None, description="Archived season id to read instead of live ratings"),
     db: AsyncSession = Depends(get_db),
 ):
+    if not is_valid_format(format):
+        raise HTTPException(status_code=400, detail="format must be 1v1 through 5v5")
 
     # Historical ladder for an archived season (1v1 snapshots).
     if season:
@@ -100,7 +104,9 @@ async def get_leaderboard(
             return entries
 
     q = select(Rating).options(selectinload(Rating.player)).where(
-        Rating.format == format, Rating.player_id.isnot(None)
+        Rating.format == format,
+        Rating.player_id.isnot(None),
+        Rating.matches_played > 0,
     )
 
     if rank:
@@ -135,7 +141,8 @@ async def get_leaderboard(
     for i, r in enumerate(ratings, 1):
         total = r.wins + r.losses
         win_rate = round(r.wins / total, 3) if total > 0 else 0.0
-        rank_title, rank_color = get_rank(r.elo, i if i <= 10 and r.elo >= TOP_RANK_MIN_ELO else None)
+        top_pos = r.top_position if r.top_position is not None else (i if i <= 10 and r.elo >= TOP_RANK_MIN_ELO else None)
+        rank_title, rank_color = get_rank(r.elo, top_pos)
         entries.append(LeaderboardEntry(
             rank=i,
             player_id=r.player_id,
@@ -221,10 +228,16 @@ async def get_team_leaderboard(
     limit: int = Query(50, ge=1, le=200),
     db: AsyncSession = Depends(get_db),
 ):
+    if not is_valid_format(format):
+        raise HTTPException(status_code=400, detail="format must be 1v1 through 5v5")
     rating_q = (
         select(Rating)
         .options(selectinload(Rating.team).selectinload(Team.members).selectinload(TeamMember.player))
-        .where(Rating.format == format, Rating.team_id.isnot(None))
+        .where(
+            Rating.format == format,
+            Rating.team_id.isnot(None),
+            Rating.matches_played > 0,
+        )
         .order_by(desc(Rating.elo))
         .limit(limit)
     )
@@ -266,14 +279,27 @@ async def get_team_leaderboard(
     return entries
 
 
+def _csv_safe(value):
+    if isinstance(value, str) and value and value[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + value
+    return value
+
+
 @router.get("/{format}/export")
 async def export_leaderboard(
     format: str,
     type: str = Query("csv"),
     db: AsyncSession = Depends(get_db),
 ):
+    if not is_valid_format(format):
+        raise HTTPException(status_code=400, detail="format must be 1v1 through 5v5")
+    export_type = (type or "").strip().lower()
+    if export_type not in ("csv", "json"):
+        raise HTTPException(status_code=400, detail="type must be csv or json")
     q = select(Rating).options(selectinload(Rating.player)).where(
-        Rating.format == format, Rating.player_id.isnot(None)
+        Rating.format == format,
+        Rating.player_id.isnot(None),
+        Rating.matches_played > 0,
     ).order_by(desc(Rating.elo))
 
     result = await db.execute(q)
@@ -283,7 +309,8 @@ async def export_leaderboard(
     for i, r in enumerate(ratings, 1):
         total = r.wins + r.losses
         win_rate = round(r.wins / total, 3) if total > 0 else 0.0
-        rank_title, _ = get_rank(r.elo, i if i <= 10 else None)
+        top_pos = r.top_position if r.top_position is not None else (i if i <= 10 and r.elo >= TOP_RANK_MIN_ELO else None)
+        rank_title, _ = get_rank(r.elo, top_pos)
         export_data.append({
             "rank": i,
             "name": r.player.username if r.player else "Unknown",
@@ -295,19 +322,22 @@ async def export_leaderboard(
             "streak": r.streak or 0,
         })
 
-    if type == "json":
+    if export_type == "json":
         return Response(
             content=json.dumps(export_data),
             media_type="application/json",
             headers={"Content-Disposition": f'attachment; filename="leaderboard_{format}.json"'},
         )
 
-    csv_lines = ["rank,name,elo,rank_title,wins,losses,win_rate,streak"]
+    fieldnames = ["rank", "name", "elo", "rank_title", "wins", "losses", "win_rate", "streak"]
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(fieldnames)
     for row in export_data:
-        csv_lines.append(f'{row["rank"]},{row["name"]},{row["elo"]},{row["rank_title"]},{row["wins"]},{row["losses"]},{row["win_rate"]},{row["streak"]}')
+        writer.writerow([_csv_safe(row[k]) for k in fieldnames])
 
     return Response(
-        content="\n".join(csv_lines),
+        content=buf.getvalue(),
         media_type="text/csv",
         headers={"Content-Disposition": f'attachment; filename="leaderboard_{format}.csv"'},
     )

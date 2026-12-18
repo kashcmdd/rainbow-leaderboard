@@ -1,31 +1,38 @@
 import uuid
 from pathlib import Path
-from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from sqlalchemy import desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.avatars import (
+    ALLOWED_EXTENSIONS,
+    MAX_FILE_SIZE,
+    delete_avatar_file,
+    save_avatar_file,
+    validate_avatar_image,
+    validate_avatar_url,
+)
 from app.config import settings
 from app.csrf import csrf_protect
 from app.database import get_db
 from app.deps import player_for_discord_id, require_admin, require_user, user_is_admin
-from app.merge import merge_players
-from app.models import Match, Player, Rating, RatingHistory, Season, SeasonSnapshot, Team, TeamMember
-from app.ranks import get_rank
-from app.schemas import AvatarSet, PlayerCreate, PlayerOut
+from app.models import ClaimRequest, Match, Player, Rating, RatingHistory, Season, SeasonSnapshot, Team, TeamMember
+from app.ranks import get_rank, recalculate_top_positions
+from app.ratelimit import rate_limit
+from app.schemas import AvatarSet, PlayerCreate, PlayerOut, is_valid_format
 from app.schemas_admin import PlayerUpdate
-
-AVATAR_DIR = Path(__file__).parent.parent / "static" / "avatars"
-ALLOWED_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
-MAX_FILE_SIZE = 2 * 1024 * 1024  # 2MB
 
 router = APIRouter(prefix="/api/players", tags=["players"])
 
 
 @router.post("", response_model=PlayerOut)
-async def create_player(body: PlayerCreate, db: AsyncSession = Depends(get_db), _: dict = Depends(require_user), __: None = Depends(csrf_protect)):
+async def create_player(body: PlayerCreate, request: Request, db: AsyncSession = Depends(get_db), _: dict = Depends(require_user), __: None = Depends(csrf_protect), _rl: None = Depends(rate_limit(30, 60))):
+    session_user = request.session.get("user")
+    caller = await player_for_discord_id(db, session_user["id"]) if session_user else None
+    if caller and caller.is_banned and not await user_is_admin(db, session_user):
+        raise HTTPException(status_code=403, detail="Your account is banned")
     existing = await db.execute(select(Player).where(Player.username == body.username))
     if existing.scalar_one_or_none():
         raise HTTPException(status_code=409, detail="Player already exists")
@@ -82,6 +89,7 @@ async def compare_players(
                     select(func.count(Rating.id)).where(
                         Rating.format == r.format,
                         Rating.player_id.isnot(None),
+                        Rating.matches_played > 0,
                         Rating.elo > r.elo,
                     )
                 )
@@ -242,38 +250,48 @@ async def get_player_h2h(player_id: uuid.UUID, db: AsyncSession = Depends(get_db
     return {"opponents": opponents[:12]}
 
 
-@router.post("/claim")
-async def claim_player(request: Request, db: AsyncSession = Depends(get_db), _: None = Depends(csrf_protect)):
-    """Link this Discord account to the matching unlinked player from sign-in."""
+@router.post("/{player_id}/claim-request")
+async def request_claim(player_id: uuid.UUID, request: Request, db: AsyncSession = Depends(get_db), _: None = Depends(csrf_protect), _rl: None = Depends(rate_limit(10, 60))):
+    """Queue a claim of an unlinked player for admin approval."""
     session_user = request.session.get("user")
     if not session_user:
         raise HTTPException(status_code=401, detail="Not logged in")
-    candidate_id = request.session.get("claim_candidate")
-    if not candidate_id:
-        raise HTTPException(status_code=400, detail="Nothing to claim")
-    try:
-        candidate = await db.get(Player, uuid.UUID(str(candidate_id)))
-    except ValueError:
-        candidate = None
-    if candidate is None or candidate.discord_id:
-        request.session.pop("claim_candidate", None)
-        raise HTTPException(status_code=400, detail="This player cannot be claimed")
-    current = await player_for_discord_id(db, session_user["id"])
-    if current is None:
+    target = await db.get(Player, player_id)
+    if not target:
         raise HTTPException(status_code=404, detail="Player not found")
-
-    if current.id != candidate.id:
-        await merge_players(db, candidate, current)
-        await db.commit()
-    request.session["user"]["username"] = candidate.username
-    request.session.pop("claim_candidate", None)
-    return {"status": "claimed", "player_id": str(candidate.id), "username": candidate.username}
-
-
-@router.post("/claim/dismiss")
-async def dismiss_claim(request: Request):
-    request.session.pop("claim_candidate", None)
-    return {"status": "ok"}
+    if target.discord_id:
+        raise HTTPException(status_code=409, detail="This player is already linked to a Discord account")
+    current = await player_for_discord_id(db, session_user["id"])
+    if current and current.is_banned:
+        raise HTTPException(status_code=403, detail="Your account is banned")
+    if current and current.id == target.id:
+        return {"status": "already_claimed", "player_id": str(target.id)}
+    pending = (await db.execute(
+        select(ClaimRequest).where(
+            ClaimRequest.player_id == target.id,
+            ClaimRequest.discord_id == session_user["id"],
+            ClaimRequest.status == "pending",
+        ).limit(1)
+    )).scalar_one_or_none()
+    if pending:
+        return {"status": "pending", "request_id": str(pending.id), "player_id": str(target.id)}
+    other_pending = (await db.execute(
+        select(ClaimRequest).where(
+            ClaimRequest.player_id == target.id,
+            ClaimRequest.status == "pending",
+        ).limit(1)
+    )).scalar_one_or_none()
+    if other_pending:
+        raise HTTPException(status_code=409, detail="A claim request for this player is already pending")
+    claim = ClaimRequest(
+        player_id=target.id,
+        discord_id=session_user["id"],
+        discord_name=str(session_user.get("username") or "")[:64],
+        status="pending",
+    )
+    db.add(claim)
+    await db.commit()
+    return {"status": "pending", "request_id": str(claim.id), "player_id": str(target.id)}
 
 
 @router.get("/{player_id}")
@@ -295,6 +313,7 @@ async def get_player(player_id: uuid.UUID, request: Request, db: AsyncSession = 
                 select(func.count(Rating.id)).where(
                     Rating.format == r.format,
                     Rating.player_id.isnot(None),
+                    Rating.matches_played > 0,
                     Rating.elo > r.elo,
                 )
             )
@@ -334,17 +353,31 @@ async def get_player(player_id: uuid.UUID, request: Request, db: AsyncSession = 
 
 
 @router.patch("/{player_id}")
-async def update_player(player_id: uuid.UUID, body: PlayerUpdate, db: AsyncSession = Depends(get_db), _: dict = Depends(require_admin), __: None = Depends(csrf_protect)):
+async def update_player(player_id: uuid.UUID, body: PlayerUpdate, db: AsyncSession = Depends(get_db), _: dict = Depends(require_admin), __: None = Depends(csrf_protect), _rl: None = Depends(rate_limit(120, 60))):
     result = await db.execute(select(Player).where(Player.id == player_id))
     player = result.scalar_one_or_none()
     if not player:
         raise HTTPException(status_code=404, detail="Player not found")
 
     if body.username is not None:
+        clash = (await db.execute(
+            select(Player.id).where(Player.username == body.username, Player.id != player_id).limit(1)
+        )).scalars().first()
+        if clash:
+            raise HTTPException(status_code=409, detail="Another player already has that username")
         player.username = body.username
 
     if body.discord_id is not None:
-        player.discord_id = body.discord_id
+        discord_id = body.discord_id.strip() or None
+        if discord_id:
+            if len(discord_id) > 32:
+                raise HTTPException(status_code=400, detail="Discord id is too long")
+            clash = (await db.execute(
+                select(Player.id).where(Player.discord_id == discord_id, Player.id != player_id).limit(1)
+            )).scalars().first()
+            if clash:
+                raise HTTPException(status_code=409, detail="That Discord account is already linked to another player")
+        player.discord_id = discord_id
 
     if any(v is not None for v in [body.elo, body.wins, body.losses]):
         result = await db.execute(
@@ -366,6 +399,9 @@ async def update_player(player_id: uuid.UUID, body: PlayerUpdate, db: AsyncSessi
         rating.matches_played = rating.wins + rating.losses
 
     await db.commit()
+    if any(v is not None for v in [body.elo, body.wins, body.losses]):
+        await recalculate_top_positions(db)
+        await db.commit()
     return {"status": "ok"}
 
 
@@ -377,6 +413,7 @@ async def set_avatar(
     body: AvatarSet = None,
     file: UploadFile = File(None),
     _: None = Depends(csrf_protect),
+    _rl: None = Depends(rate_limit(30, 60)),
 ):
     result = await db.execute(select(Player).where(Player.id == player_id))
     player = result.scalar_one_or_none()
@@ -386,6 +423,10 @@ async def set_avatar(
     # Auth: player can only update their own, admins can update anyone's
     session_user = request.session.get("user")
     is_admin = await user_is_admin(db, session_user)
+    if not is_admin and session_user:
+        caller = await player_for_discord_id(db, session_user["id"])
+        if caller and caller.is_banned:
+            raise HTTPException(status_code=403, detail="Your account is banned")
     is_owner = session_user and (
         str(player.discord_id) == str(session_user["id"]) if player.discord_id else False
     )
@@ -395,42 +436,27 @@ async def set_avatar(
     if file and file.filename:
         ext = Path(file.filename).suffix.lower()
         if ext not in ALLOWED_EXTENSIONS:
-            raise HTTPException(status_code=400, detail=f"Unsupported file type: {ext}. Allowed: {', '.join(ALLOWED_EXTENSIONS)}")
-        contents = await file.read()
+            raise HTTPException(status_code=400, detail=f"Unsupported file type: {ext}. Allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}")
+        contents = await file.read(MAX_FILE_SIZE + 1)
         if len(contents) > MAX_FILE_SIZE:
             raise HTTPException(status_code=400, detail="File too large (max 2MB)")
-        AVATAR_DIR.mkdir(parents=True, exist_ok=True)
-        filename = f"{player_id}_{uuid.uuid4().hex[:8]}{ext}"
-        filepath = AVATAR_DIR / filename
-        filepath.write_bytes(contents)
+        validate_avatar_image(contents, ext)
+        old_url = player.avatar_url
+        avatar_url = save_avatar_file(player_id, contents, ext)
+        delete_avatar_file(old_url)
         # Relative path: the same upload must resolve on every hostname the
         # app is served from (tailnet name and public tunnel domain).
-        avatar_url = f"/static/avatars/{filename}"
         player.avatar_url = avatar_url
     else:
         try:
             body = await request.json()
         except Exception:
             raise HTTPException(status_code=400, detail="Send a file (multipart 'file') or JSON with {'url': '...'}") from None
-        url = body.get("url")
+        url = body.get("url") if isinstance(body, dict) else None
         if not url:
             raise HTTPException(status_code=400, detail="Provide a 'url' field in JSON body or upload a 'file'")
-        if not isinstance(url, str):
-            raise HTTPException(status_code=400, detail="Invalid URL")
-        url = url.strip()
-        if len(url) > 512:
-            raise HTTPException(status_code=400, detail="URL is too long")
-        # Anything that can break out of the src="" attribute in the templates
-        # is rejected here as well as escaped at render time.
-        if any(ch in url for ch in '<>"\'`\\ \t\r\n'):
-            raise HTTPException(status_code=400, detail="URL contains invalid characters")
-        parsed = urlparse(url)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
-            raise HTTPException(status_code=400, detail="Invalid URL protocol")
-        hostname = (parsed.hostname or "").lower()
-        blocked = {"localhost", "127.0.0.1", "0.0.0.0", "::1", "::ffff:0:0", "db", "metadata.google.internal", "metadata.internal"}
-        if hostname in blocked or hostname.startswith(("169.254.", "10.", "172.", "192.168.", "127.", "0.")):
-            raise HTTPException(status_code=400, detail="URL cannot point to internal services")
+        url = validate_avatar_url(url)
+        delete_avatar_file(player.avatar_url)
         player.avatar_url = url
 
     await db.commit()
@@ -438,7 +464,7 @@ async def set_avatar(
 
 
 @router.delete("/{player_id}/avatar")
-async def remove_avatar(player_id: uuid.UUID, request: Request, db: AsyncSession = Depends(get_db), _: None = Depends(csrf_protect)):
+async def remove_avatar(player_id: uuid.UUID, request: Request, db: AsyncSession = Depends(get_db), _: None = Depends(csrf_protect), _rl: None = Depends(rate_limit(30, 60))):
     result = await db.execute(select(Player).where(Player.id == player_id))
     player = result.scalar_one_or_none()
     if not player:
@@ -450,18 +476,22 @@ async def remove_avatar(player_id: uuid.UUID, request: Request, db: AsyncSession
     )
     if not is_admin and not is_owner:
         raise HTTPException(status_code=403, detail="Not authorized")
+    delete_avatar_file(player.avatar_url)
     player.avatar_url = None
     await db.commit()
     return {"status": "ok"}
 
 
 @router.delete("/{player_id}")
-async def delete_player(player_id: uuid.UUID, db: AsyncSession = Depends(get_db), _: dict = Depends(require_admin), __: None = Depends(csrf_protect)):
+async def delete_player(player_id: uuid.UUID, db: AsyncSession = Depends(get_db), _: dict = Depends(require_admin), __: None = Depends(csrf_protect), _rl: None = Depends(rate_limit(60, 60))):
     result = await db.execute(select(Player).where(Player.id == player_id))
     player = result.scalar_one_or_none()
     if not player:
         raise HTTPException(status_code=404, detail="Player not found")
+    delete_avatar_file(player.avatar_url)
     await db.delete(player)
+    await db.commit()
+    await recalculate_top_positions(db)
     await db.commit()
     return {"status": "deleted"}
 
@@ -473,6 +503,8 @@ async def get_player_history(
     limit: int = Query(100, ge=1, le=500),
     db: AsyncSession = Depends(get_db),
 ):
+    if not is_valid_format(format):
+        raise HTTPException(status_code=400, detail="format must be 1v1 through 5v5")
     # Get the player's rating
     rating = (await db.execute(
         select(Rating).where(Rating.player_id == player_id, Rating.format == format)

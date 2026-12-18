@@ -1,12 +1,38 @@
+import re
 from datetime import datetime
 from typing import Optional
+from urllib.parse import urlparse
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+USERNAME_RE = re.compile(r"^[\w\-. ]{2,64}$")
+FORMAT_RE = re.compile(r"^([1-5])v\1$")
+
+
+def is_valid_username(name: str | None) -> bool:
+    return bool(name) and bool(USERNAME_RE.match(name))
+
+
+def is_valid_format(value: str | None) -> bool:
+    return bool(value) and bool(FORMAT_RE.match(value))
+
+
+def validate_format(value: str) -> str:
+    if not is_valid_format(value):
+        raise ValueError("format must be 1v1 through 5v5")
+    return value
 
 
 class PlayerCreate(BaseModel):
     username: str = Field(..., min_length=2, max_length=64)
+
+    @field_validator("username")
+    @classmethod
+    def _valid_username(cls, value: str) -> str:
+        if not is_valid_username(value):
+            raise ValueError("username must be 2-64 letters, digits, _ . - and spaces")
+        return value
 
 
 class AvatarSet(BaseModel):
@@ -30,9 +56,20 @@ class TeamCreate(BaseModel):
     name: Optional[str] = None
     player_ids: list[UUID]
 
+    @field_validator("format")
+    @classmethod
+    def _valid_format(cls, value: str) -> str:
+        return validate_format(value)
+
 
 class MatchReport(BaseModel):
     format: str = Field(..., pattern=r"^\d+v\d+$")
+
+    @field_validator("format")
+    @classmethod
+    def _valid_format(cls, value: str) -> str:
+        return validate_format(value)
+
     team_a_player_ids: list[UUID] = Field(default_factory=list)
     team_b_player_ids: list[UUID] = Field(default_factory=list)
     team_a_player_names: list[str] = Field(default_factory=list)
@@ -43,6 +80,19 @@ class MatchReport(BaseModel):
     side_a: Optional[str] = Field(None, pattern=r"^(attack|defense)$")
     operator_bans: list[str] = Field(default_factory=list)
     evidence_url: Optional[str] = Field(None, max_length=512)
+
+    @field_validator("evidence_url")
+    @classmethod
+    def _http_evidence(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value.strip():
+            return None
+        value = value.strip()
+        if any(ch in value for ch in '<>"\'`\\') or any(ord(ch) < 32 or ch.isspace() for ch in value):
+            raise ValueError("evidence_url contains invalid characters")
+        parsed = urlparse(value)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError("evidence_url must be an http(s) URL")
+        return value
 
     def infer_winner(self) -> Optional[str]:
         if self.score_a > self.score_b:

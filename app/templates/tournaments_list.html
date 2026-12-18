@@ -34,7 +34,7 @@ async function loadTournaments() {
   }
   document.getElementById('tournamentsList').innerHTML = html;
 }
-function esc(s) { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
+function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function(c) { return {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]; }); }
 loadTournaments();
 </script>
 {% endblock %}

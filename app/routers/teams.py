@@ -12,6 +12,7 @@ from app.database import get_db
 from app.deps import player_for_discord_id, require_user, user_is_admin
 from app.models import Match, Player, Rating, RatingHistory, Team, TeamMember
 from app.ranks import get_rank
+from app.ratelimit import rate_limit
 from app.schemas import TeamCreate, TeamUpdate
 
 router = APIRouter(prefix="/api/teams", tags=["teams"])
@@ -85,8 +86,11 @@ async def create_team(
     db: AsyncSession = Depends(get_db),
     _: dict = Depends(require_user),
     __: None = Depends(csrf_protect),
+    _rl: None = Depends(rate_limit(30, 60)),
 ):
     user, creator, _is_admin = await _viewer(db, request)
+    if creator and creator.is_banned and not _is_admin:
+        raise HTTPException(status_code=403, detail="Your account is banned")
     ids = [str(pid) for pid in body.player_ids]
     _validate_roster(body.format, ids)
     players = (await db.execute(select(Player).where(Player.id.in_(body.player_ids)))).scalars().all()
@@ -140,6 +144,7 @@ async def update_team(
     db: AsyncSession = Depends(get_db),
     _: dict = Depends(require_user),
     __: None = Depends(csrf_protect),
+    _rl: None = Depends(rate_limit(60, 60)),
 ):
     team = (await db.execute(
         select(Team).options(selectinload(Team.members)).where(Team.id == team_id)
@@ -147,6 +152,8 @@ async def update_team(
     if not team:
         raise HTTPException(status_code=404, detail="Team not found")
     _user, player, is_admin = await _viewer(db, request)
+    if player and player.is_banned and not is_admin:
+        raise HTTPException(status_code=403, detail="Your account is banned")
     if not _can_manage(team, player, is_admin):
         raise HTTPException(status_code=403, detail="Only the captain or an admin can edit this team")
 
@@ -158,16 +165,15 @@ async def update_team(
         _validate_roster(team.format, ids)
         current_ids = {str(m.player_id) for m in team.members}
         if set(ids) != current_ids:
-            open_matches = (await db.execute(
+            played = (await db.execute(
                 select(func.count(Match.id)).where(
-                    Match.status.in_(("pending", "disputed")),
                     or_(Match.team_a_id == team.id, Match.team_b_id == team.id),
                 )
             )).scalar() or 0
-            if open_matches:
+            if played:
                 raise HTTPException(
                     status_code=409,
-                    detail="Confirm or resolve this team's pending match before changing the roster",
+                    detail="A team roster is immutable after its first match; create a new team for a changed roster",
                 )
         players = (await db.execute(select(Player).where(Player.id.in_(body.player_ids)))).scalars().all()
         if len(players) != len(ids):
@@ -200,11 +206,14 @@ async def deactivate_team(
     db: AsyncSession = Depends(get_db),
     _: dict = Depends(require_user),
     __: None = Depends(csrf_protect),
+    _rl: None = Depends(rate_limit(60, 60)),
 ):
     team = await db.get(Team, team_id)
     if not team:
         raise HTTPException(status_code=404, detail="Team not found")
     _user, player, is_admin = await _viewer(db, request)
+    if player and player.is_banned and not is_admin:
+        raise HTTPException(status_code=403, detail="Your account is banned")
     if not _can_manage(team, player, is_admin):
         raise HTTPException(status_code=403, detail="Only the captain or an admin can deactivate this team")
     team.is_active = False

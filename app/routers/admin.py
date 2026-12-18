@@ -12,13 +12,32 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.avatars import (
+    ALLOWED_EXTENSIONS,
+    MAX_FILE_SIZE,
+    delete_avatar_file,
+    save_avatar_file,
+    validate_avatar_image,
+)
 from app.config import settings
 from app.csrf import csrf_protect
 from app.database import get_db
 from app.deps import player_for_discord_id, require_admin
 from app.merge import merge_players
-from app.models import AuditLog, Match, Player, Rating, RatingHistory, Season, SeasonSnapshot, Team, TeamMember
+from app.models import (
+    AuditLog,
+    ClaimRequest,
+    Match,
+    Player,
+    Rating,
+    RatingHistory,
+    Season,
+    SeasonSnapshot,
+    Team,
+    TeamMember,
+)
 from app.ranks import RANKS, recalculate_top_positions
+from app.ratelimit import rate_limit
 from app.routers.matches import (
     _apply_result,
     _day_end,
@@ -26,14 +45,10 @@ from app.routers.matches import (
     _validate_scores,
     reverse_match_result,
 )
+from app.schemas import is_valid_username
 from app.schemas_admin import MatchUpdate, NotesUpdate
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
-
-AVATAR_DIR = Path(__file__).parent.parent / "static" / "avatars"
-ALLOWED_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
-MAX_FILE_SIZE = 2 * 1024 * 1024
-
 
 async def _log_audit(db: AsyncSession, admin_user: dict, action: str, target_id: str = None, target_name: str = None, details: str = None):
     entry = AuditLog(
@@ -96,7 +111,7 @@ async def check_admin(request: Request, db: AsyncSession = Depends(get_db)):
 
 
 @router.get("/stats")
-async def get_admin_stats(db: AsyncSession = Depends(get_db), _: dict = Depends(require_admin)):
+async def get_admin_stats(db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin)):
     total_players = (await db.execute(select(func.count(Player.id)))).scalar() or 0
     total_matches = (await db.execute(select(func.count(Match.id)))).scalar() or 0
     total_ratings = (await db.execute(select(func.count(Rating.id)))).scalar() or 0
@@ -105,21 +120,20 @@ async def get_admin_stats(db: AsyncSession = Depends(get_db), _: dict = Depends(
     highest_elo = (await db.execute(select(func.max(Rating.elo)))).scalar() or 0
 
     seven_days_ago = datetime.now(timezone.utc) - timedelta(days=7)
-    active_player_ids = set()
-    recent_matches = await db.execute(
-        select(Match).where(Match.played_at >= seven_days_ago)
+    active_rows = await db.execute(
+        select(Player.id)
+        .join(TeamMember, TeamMember.player_id == Player.id)
+        .join(
+            Match,
+            or_(Match.team_a_id == TeamMember.team_id, Match.team_b_id == TeamMember.team_id),
+        )
+        .where(
+            Match.played_at >= seven_days_ago,
+            Match.status == "confirmed",
+        )
+        .distinct()
     )
-    for m in recent_matches.scalars().all():
-        members_a = await db.execute(
-            select(Player).join(TeamMember).where(TeamMember.team_id == m.team_a_id)
-        )
-        for p in members_a.scalars().all():
-            active_player_ids.add(str(p.id))
-        members_b = await db.execute(
-            select(Player).join(TeamMember).where(TeamMember.team_id == m.team_b_id)
-        )
-        for p in members_b.scalars().all():
-            active_player_ids.add(str(p.id))
+    active_player_ids = {str(pid) for pid in active_rows.scalars().all()}
 
     distribution = {name: 0 for name, _, _ in RANKS}
     all_ratings = (await db.execute(select(Rating.elo))).scalars().all()
@@ -140,6 +154,7 @@ async def get_admin_stats(db: AsyncSession = Depends(get_db), _: dict = Depends(
         "avg_elo": round(avg_elo),
         "highest_elo": highest_elo,
         "owner_ids": settings.admin_discord_ids,
+        "is_owner": admin_user["id"] in settings.admin_discord_ids,
         "distribution": [{"rank": k, "count": v, "color": rank_color_map.get(k, "#666666")} for k, v in distribution.items() if v > 0],
     }
 
@@ -265,7 +280,7 @@ async def get_recent_matches(
 
 
 @router.post("/players/{player_id}/merge")
-async def admin_merge_players(player_id: uuid.UUID, body: dict, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect)):
+async def admin_merge_players(player_id: uuid.UUID, body: dict, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect), _rl: None = Depends(rate_limit(120, 60))):
     target = await db.get(Player, player_id)
     if not target:
         raise HTTPException(status_code=404, detail="Player not found")
@@ -291,8 +306,86 @@ async def admin_merge_players(player_id: uuid.UUID, body: dict, db: AsyncSession
     return {"status": "ok", "id": str(target.id), "username": target.username}
 
 
+@router.get("/claim-requests")
+async def list_claim_requests(db: AsyncSession = Depends(get_db), _: dict = Depends(require_admin)):
+    rows = (await db.execute(
+        select(ClaimRequest, Player)
+        .join(Player, Player.id == ClaimRequest.player_id)
+        .where(ClaimRequest.status == "pending")
+        .order_by(ClaimRequest.created_at.asc())
+    )).all()
+    return [{
+        "id": str(req.id),
+        "player_id": str(req.player_id),
+        "player_name": player.username,
+        "discord_id": req.discord_id,
+        "discord_name": req.discord_name,
+        "created_at": req.created_at.isoformat() if req.created_at else None,
+    } for req, player in rows]
+
+
+@router.post("/claim-requests/{request_id}/approve")
+async def approve_claim_request(request_id: uuid.UUID, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect), _rl: None = Depends(rate_limit(60, 60))):
+    claim = (await db.execute(
+        select(ClaimRequest).where(ClaimRequest.id == request_id).with_for_update()
+    )).scalar_one_or_none()
+    if not claim:
+        raise HTTPException(status_code=404, detail="Claim request not found")
+    if claim.status != "pending":
+        raise HTTPException(status_code=409, detail="This claim request is no longer pending")
+    target = await db.get(Player, claim.player_id)
+    if not target:
+        raise HTTPException(status_code=404, detail="Player not found")
+    if target.discord_id:
+        claim.status = "rejected"
+        claim.resolved_at = datetime.now(timezone.utc)
+        claim.resolved_by = admin_user["username"]
+        await db.commit()
+        raise HTTPException(status_code=409, detail="This player is already linked to a Discord account")
+    current = await player_for_discord_id(db, claim.discord_id)
+    if current and current.is_banned:
+        raise HTTPException(status_code=400, detail="The requesting account is banned")
+    if current and current.id != target.id:
+        await merge_players(db, target, current)
+    if not target.discord_id:
+        target.discord_id = claim.discord_id
+    claim.status = "approved"
+    claim.resolved_at = datetime.now(timezone.utc)
+    claim.resolved_by = admin_user["username"]
+    await _log_audit(
+        db, admin_user, "approve_claim", target_id=target.id, target_name=target.username,
+        details=f"linked Discord id {claim.discord_id}",
+    )
+    await db.commit()
+    await recalculate_top_positions(db)
+    await db.commit()
+    return {"status": "approved", "player_id": str(target.id), "username": target.username}
+
+
+@router.post("/claim-requests/{request_id}/reject")
+async def reject_claim_request(request_id: uuid.UUID, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect), _rl: None = Depends(rate_limit(60, 60))):
+    claim = (await db.execute(
+        select(ClaimRequest).where(ClaimRequest.id == request_id).with_for_update()
+    )).scalar_one_or_none()
+    if not claim:
+        raise HTTPException(status_code=404, detail="Claim request not found")
+    if claim.status != "pending":
+        raise HTTPException(status_code=409, detail="This claim request is no longer pending")
+    target = await db.get(Player, claim.player_id)
+    claim.status = "rejected"
+    claim.resolved_at = datetime.now(timezone.utc)
+    claim.resolved_by = admin_user["username"]
+    await _log_audit(
+        db, admin_user, "reject_claim", target_id=claim.player_id,
+        target_name=target.username if target else None,
+        details=f"Discord id {claim.discord_id}",
+    )
+    await db.commit()
+    return {"status": "rejected"}
+
+
 @router.delete("/matches/{match_id}")
-async def delete_match(match_id: uuid.UUID, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), __: None = Depends(csrf_protect)):
+async def delete_match(match_id: uuid.UUID, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), __: None = Depends(csrf_protect), _rl: None = Depends(rate_limit(120, 60))):
     match = (await db.execute(
         select(Match)
         .options(
@@ -300,6 +393,7 @@ async def delete_match(match_id: uuid.UUID, db: AsyncSession = Depends(get_db), 
             selectinload(Match.team_b).selectinload(Team.members),
         )
         .where(Match.id == match_id)
+        .with_for_update()
     )).scalar_one_or_none()
     if not match:
         raise HTTPException(status_code=404, detail="Match not found")
@@ -321,7 +415,7 @@ async def delete_match(match_id: uuid.UUID, db: AsyncSession = Depends(get_db), 
 
 
 @router.post("/bulk/reset-stats")
-async def bulk_reset_stats(body: dict, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect)):
+async def bulk_reset_stats(body: dict, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect), _rl: None = Depends(rate_limit(120, 60))):
     player_ids = _uuid_list(body.get("player_ids", []))
     for pid in player_ids:
         team_ids = select(TeamMember.team_id).where(TeamMember.player_id == pid)
@@ -335,27 +429,33 @@ async def bulk_reset_stats(body: dict, db: AsyncSession = Depends(get_db), admin
         for r in ratings.scalars().all():
             _reset_rating(r)
     await db.commit()
+    await recalculate_top_positions(db)
+    await db.commit()
     return {"status": "ok", "reset_count": len(player_ids)}
 
 
 @router.post("/bulk/delete")
-async def bulk_delete_players(body: dict, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect)):
+async def bulk_delete_players(body: dict, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect), _rl: None = Depends(rate_limit(120, 60))):
     player_ids = _uuid_list(body.get("player_ids", []))
     for pid in player_ids:
         player = await db.get(Player, pid)
         if player:
+            delete_avatar_file(player.avatar_url)
             await _log_audit(db, admin_user, "bulk_delete_player", target_id=pid, target_name=player.username)
             await db.delete(player)
+    await db.commit()
+    await recalculate_top_positions(db)
     await db.commit()
     return {"status": "ok", "deleted_count": len(player_ids)}
 
 
 @router.post("/bulk/clear-avatar")
-async def bulk_clear_avatar(body: dict, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect)):
+async def bulk_clear_avatar(body: dict, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect), _rl: None = Depends(rate_limit(120, 60))):
     player_ids = _uuid_list(body.get("player_ids", []))
     for pid in player_ids:
         player = await db.get(Player, pid)
         if player:
+            delete_avatar_file(player.avatar_url)
             player.avatar_url = None
             await _log_audit(db, admin_user, "clear_avatar", target_id=pid, target_name=player.username)
     await db.commit()
@@ -363,7 +463,7 @@ async def bulk_clear_avatar(body: dict, db: AsyncSession = Depends(get_db), admi
 
 
 @router.post("/clear-leaderboard")
-async def clear_leaderboard(db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect)):
+async def clear_leaderboard(db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect), _rl: None = Depends(rate_limit(120, 60))):
     await db.execute(sa_delete(RatingHistory))
     await db.execute(sa_delete(Match))
     await db.execute(sa_delete(Rating))
@@ -373,7 +473,7 @@ async def clear_leaderboard(db: AsyncSession = Depends(get_db), admin_user: dict
 
 
 @router.post("/reset-leaderboard")
-async def reset_leaderboard(db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect)):
+async def reset_leaderboard(db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect), _rl: None = Depends(rate_limit(120, 60))):
     await db.execute(sa_delete(RatingHistory))
     await db.execute(sa_delete(Match))
     await db.execute(sa_update(Rating).values(
@@ -393,7 +493,12 @@ async def reset_leaderboard(db: AsyncSession = Depends(get_db), admin_user: dict
 
 
 @router.post("/players/{player_id}/reset-stats")
-async def reset_player_stats(player_id: uuid.UUID, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect)):
+async def reset_player_stats(player_id: uuid.UUID, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect), _rl: None = Depends(rate_limit(120, 60))):
+    """Reset a player by deleting every match they played.
+
+    This intentionally also removes those matches from their opponents' records
+    and reverses the ratings each opponent earned or lost in them.
+    """
     result = await db.execute(select(Rating).where(Rating.player_id == player_id))
     ratings = result.scalars().all()
     if not ratings:
@@ -411,11 +516,13 @@ async def reset_player_stats(player_id: uuid.UUID, db: AsyncSession = Depends(ge
         _reset_rating(r)
     await _log_audit(db, admin_user, "reset_player_stats", target_id=player_id)
     await db.commit()
+    await recalculate_top_positions(db)
+    await db.commit()
     return {"status": "reset"}
 
 
 @router.post("/clear-all-player-stats")
-async def clear_all_player_stats(db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect)):
+async def clear_all_player_stats(db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect), _rl: None = Depends(rate_limit(120, 60))):
     await db.execute(sa_delete(RatingHistory))
     await db.execute(sa_delete(Match))
     await db.execute(sa_update(Rating).values(
@@ -435,7 +542,7 @@ async def clear_all_player_stats(db: AsyncSession = Depends(get_db), admin_user:
 
 
 @router.post("/players/{player_id}/toggle-admin")
-async def toggle_admin(player_id: uuid.UUID, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect)):
+async def toggle_admin(player_id: uuid.UUID, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect), _rl: None = Depends(rate_limit(120, 60))):
     pid = player_id
     player = await db.get(Player, pid)
     if not player:
@@ -467,7 +574,9 @@ async def get_audit_log(limit: int = Query(100, ge=1, le=500), db: AsyncSession 
 
 
 @router.post("/clear-audit-log")
-async def clear_audit_log(db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect)):
+async def clear_audit_log(db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect), _rl: None = Depends(rate_limit(120, 60))):
+    if admin_user["id"] not in settings.admin_discord_ids:
+        raise HTTPException(status_code=403, detail="Only the owner can clear the audit log")
     await db.execute(sa_delete(AuditLog))
     await _log_audit(db, admin_user, "clear_audit_log")
     await db.commit()
@@ -475,18 +584,23 @@ async def clear_audit_log(db: AsyncSession = Depends(get_db), admin_user: dict =
 
 
 @router.post("/players/{player_id}/adjust-elo")
-async def adjust_elo(player_id: uuid.UUID, body: dict, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect)):
+async def adjust_elo(player_id: uuid.UUID, body: dict, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect), _rl: None = Depends(rate_limit(120, 60))):
     pid = player_id
     player = await db.get(Player, pid)
     if not player:
         raise HTTPException(status_code=404, detail="Player not found")
 
     amount = body.get("amount")
-    reason = body.get("reason", "").strip()
-    if amount is None or not isinstance(amount, int):
+    raw_reason = body.get("reason", "")
+    reason = raw_reason.strip() if isinstance(raw_reason, str) else ""
+    if amount is None or isinstance(amount, bool) or not isinstance(amount, int):
         raise HTTPException(status_code=400, detail="Invalid amount")
+    if abs(amount) > 100000:
+        raise HTTPException(status_code=400, detail="Amount is too large")
     if not reason:
         raise HTTPException(status_code=400, detail="Reason is required")
+    if len(reason) > 500:
+        raise HTTPException(status_code=400, detail="Reason is too long")
 
     rating = (await db.execute(
         select(Rating).where(Rating.player_id == player_id, Rating.format == "1v1")
@@ -494,20 +608,30 @@ async def adjust_elo(player_id: uuid.UUID, body: dict, db: AsyncSession = Depend
     if not rating:
         raise HTTPException(status_code=404, detail="No 1v1 rating found for this player")
 
+    now = datetime.now(timezone.utc)
     old_elo = rating.elo
-    rating.elo = max(rating.elo + amount, 0)
-    from datetime import datetime, timezone
-    rating.rd_updated_at = datetime.now(timezone.utc)
-    rating.last_active = datetime.now(timezone.utc)
+    rating.elo = max(rating.elo + amount, settings.rating_floor)
+    rating.rd_updated_at = now
+    rating.last_active = now
+    rating.last_updated = now
+    db.add(RatingHistory(
+        rating_id=rating.id,
+        player_id=player_id,
+        elo_before=old_elo,
+        elo_after=rating.elo,
+        match_id=None,
+    ))
     await _log_audit(db, admin_user, "elo_adjustment",
                      target_id=player_id, target_name=player.username,
                      details=f"{old_elo} -> {rating.elo} ({amount:+d}) - {reason}")
+    await db.commit()
+    await recalculate_top_positions(db)
     await db.commit()
     return {"status": "ok", "old_elo": old_elo, "new_elo": rating.elo, "amount": amount}
 
 
 @router.post("/players/{player_id}/toggle-ban")
-async def toggle_ban(player_id: uuid.UUID, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect)):
+async def toggle_ban(player_id: uuid.UUID, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect), _rl: None = Depends(rate_limit(120, 60))):
     pid = player_id
     player = await db.get(Player, pid)
     if not player:
@@ -522,7 +646,7 @@ async def toggle_ban(player_id: uuid.UUID, db: AsyncSession = Depends(get_db), a
 
 
 @router.post("/players/{player_id}/avatar")
-async def admin_set_avatar(player_id: uuid.UUID, request: Request, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect)):
+async def admin_set_avatar(player_id: uuid.UUID, request: Request, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect), _rl: None = Depends(rate_limit(120, 60))):
     pid = player_id
     player = await db.get(Player, pid)
     if not player:
@@ -533,19 +657,17 @@ async def admin_set_avatar(player_id: uuid.UUID, request: Request, db: AsyncSess
     if not file or not file.filename:
         raise HTTPException(status_code=400, detail="No file provided")
 
-    ext = Path(file.filename).suffix.lower()
+    ext = Path(file.filename).suffix.lower() if file.filename else ""
     if ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(status_code=400, detail=f"Unsupported file type: {ext}")
 
-    contents = await file.read()
+    contents = await file.read(MAX_FILE_SIZE + 1)
     if len(contents) > MAX_FILE_SIZE:
         raise HTTPException(status_code=400, detail="File too large (max 2MB)")
-
-    AVATAR_DIR.mkdir(parents=True, exist_ok=True)
-    filename = f"{player_id}_{uuid.uuid4().hex[:8]}{ext}"
-    filepath = AVATAR_DIR / filename
-    filepath.write_bytes(contents)
-    avatar_url = f"/static/avatars/{filename}"
+    validate_avatar_image(contents, ext)
+    old_url = player.avatar_url
+    avatar_url = save_avatar_file(player_id, contents, ext)
+    delete_avatar_file(old_url)
     player.avatar_url = avatar_url
     await _log_audit(db, admin_user, "set_avatar", target_id=player_id, target_name=player.username)
     await db.commit()
@@ -606,7 +728,7 @@ async def get_season(season_id: uuid.UUID, db: AsyncSession = Depends(get_db), _
 
 
 @router.post("/seasons")
-async def create_season(body: dict, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect)):
+async def create_season(body: dict, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect), _rl: None = Depends(rate_limit(120, 60))):
     name = (body.get("name") or "").strip()
     if not name:
         raise HTTPException(status_code=400, detail="Name is required")
@@ -640,7 +762,7 @@ async def create_season(body: dict, db: AsyncSession = Depends(get_db), admin_us
 
 
 @router.post("/close-season")
-async def close_season_endpoint(body: dict, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect)):
+async def close_season_endpoint(body: dict, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect), _rl: None = Depends(rate_limit(120, 60))):
     from app.season_service import close_season
 
     name = body.get("name", "Season")
@@ -648,11 +770,12 @@ async def close_season_endpoint(body: dict, db: AsyncSession = Depends(get_db), 
 
 
 @router.delete("/players/{player_id}/avatar")
-async def admin_remove_avatar(player_id: uuid.UUID, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect)):
+async def admin_remove_avatar(player_id: uuid.UUID, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), _: None = Depends(csrf_protect), _rl: None = Depends(rate_limit(120, 60))):
     pid = player_id
     player = await db.get(Player, pid)
     if not player:
         raise HTTPException(status_code=404, detail="Player not found")
+    delete_avatar_file(player.avatar_url)
     player.avatar_url = None
     await _log_audit(db, admin_user, "remove_avatar", target_id=player_id, target_name=player.username)
     await db.commit()
@@ -678,7 +801,7 @@ async def admin_get_player(player_id: uuid.UUID, db: AsyncSession = Depends(get_
 
 
 @router.put("/players/{player_id}/notes")
-async def admin_set_notes(player_id: uuid.UUID, body: NotesUpdate, db: AsyncSession = Depends(get_db), _: dict = Depends(require_admin), __: None = Depends(csrf_protect)):
+async def admin_set_notes(player_id: uuid.UUID, body: NotesUpdate, db: AsyncSession = Depends(get_db), _: dict = Depends(require_admin), __: None = Depends(csrf_protect), _rl: None = Depends(rate_limit(120, 60))):
     pid = player_id
     player = await db.get(Player, pid)
     if not player:
@@ -689,7 +812,7 @@ async def admin_set_notes(player_id: uuid.UUID, body: NotesUpdate, db: AsyncSess
 
 
 @router.post("/players/import")
-async def admin_import_players(file: UploadFile = File(...), db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), __: None = Depends(csrf_protect)):
+async def admin_import_players(file: UploadFile = File(...), db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), __: None = Depends(csrf_protect), _rl: None = Depends(rate_limit(120, 60))):
     if not file.filename or not file.filename.endswith(".csv"):
         raise HTTPException(status_code=400, detail="Only .csv files accepted")
     contents = await file.read()
@@ -729,6 +852,9 @@ async def admin_import_players(file: UploadFile = File(...), db: AsyncSession = 
             continue
         if len(username) > 64:
             errors.append(f"{username[:40]}…: longer than 64 characters")
+            continue
+        if not is_valid_username(username):
+            errors.append(f"{username}: invalid username (2-64 letters, digits, _ . - and spaces)")
             continue
         if username.lower() in seen:
             skipped += 1
@@ -788,7 +914,7 @@ async def admin_import_players(file: UploadFile = File(...), db: AsyncSession = 
 
 
 @router.patch("/matches/{match_id}")
-async def admin_update_match(match_id: uuid.UUID, body: MatchUpdate, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), __: None = Depends(csrf_protect)):
+async def admin_update_match(match_id: uuid.UUID, body: MatchUpdate, db: AsyncSession = Depends(get_db), admin_user: dict = Depends(require_admin), __: None = Depends(csrf_protect), _rl: None = Depends(rate_limit(120, 60))):
     match = (await db.execute(
         select(Match)
         .options(
@@ -796,6 +922,7 @@ async def admin_update_match(match_id: uuid.UUID, body: MatchUpdate, db: AsyncSe
             selectinload(Match.team_b).selectinload(Team.members).selectinload(TeamMember.player),
         )
         .where(Match.id == match_id)
+        .with_for_update()
     )).scalar_one_or_none()
     if not match:
         raise HTTPException(status_code=404, detail="Match not found")

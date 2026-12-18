@@ -1,4 +1,5 @@
 .env
+.env.*
 .git
 .gitignore
 __pycache__
@@ -7,3 +8,15 @@ __pycache__
 README.md
 .dockerignore
 node_modules
+.pytest_cache
+.ruff_cache
+.github
+tests
+scripts
+assets
+backup.sh
+package.json
+package-lock.json
+postcss.config.js
+tailwind.config.js
+requirements-dev.txt

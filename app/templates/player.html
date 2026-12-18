@@ -18,6 +18,7 @@
 
 <script>
 var IS_ADMIN = {% if request.session.get("user") and request.session.get("user").get("is_admin") %}true{% else %}false{% endif %};
+var IS_LOGGED_IN = {% if request.session.get("user") %}true{% else %}false{% endif %};
 var PLAYER_ID = '{{ player_id }}';
 
 var RANK_MAP = [
@@ -68,9 +69,9 @@ function isPlayerInTeam(playerName, teamName) {
 }
 
 function esc(s) {
-    var d = document.createElement('div');
-    d.textContent = s == null ? '' : String(s);
-    return d.innerHTML;
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function(c) {
+        return {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c];
+    });
 }
 
 function cssVar(name) {
@@ -300,6 +301,7 @@ function renderProfile(root, state) {
         (best && best.provisional ? '<span class="badge badge-warn" title="Rating is still settling">Provisional</span>' : '') +
         (best && best.streak ? '<span class="badge ' + (best.streak > 0 ? 'badge-win' : 'badge-loss') + '" title="Current win/loss streak">' + (best.streak > 0 ? '+' : '') + best.streak + ' streak</span>' : '') +
         (IS_ADMIN ? '<a href="/player/' + PLAYER_ID + '/edit" class="btn btn-sm">Edit</a>' : '') +
+        (!IS_ADMIN && IS_LOGGED_IN && !p.discord_linked ? '<button id="claimRequestBtn" type="button" class="btn btn-sm">Request claim</button>' : '') +
         '</div>' +
         (form.length ? '<div class="mt-2 flex items-center gap-1.5"><span class="micro mr-1">' + (form.length >= 5 ? 'Last 5' : 'Recent') + '</span>' + formTicks + '</div>' : '') +
         (best && best.provisional ? '<p class="mt-2 text-[11px] text-ink3">Rating is still settling — play more matches.</p>' : '') +
@@ -362,6 +364,7 @@ function renderProfile(root, state) {
     }
 
     wireAvatarPicker(root, state, rank, initial);
+    wireClaimRequest();
     wireMatchFilters(state, p);
 }
 
@@ -569,6 +572,22 @@ function wireMatchFilters(state, p) {
     fmt.addEventListener('change', handler);
     df.addEventListener('change', handler);
     dt.addEventListener('change', handler);
+}
+
+function wireClaimRequest() {
+    var btn = document.getElementById('claimRequestBtn');
+    if (!btn) return;
+    btn.addEventListener('click', async function() {
+        btn.disabled = true;
+        var res = await window.apiFetch('/api/players/' + PLAYER_ID + '/claim-request', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+        if (res.ok) {
+            btn.textContent = 'Claim requested';
+        } else {
+            btn.disabled = false;
+            var e = await res.json().catch(function() { return {}; });
+            alert(e.detail || 'Could not request a claim.');
+        }
+    });
 }
 
 // ─── AVATAR PICKER ───────────────────────────────────────

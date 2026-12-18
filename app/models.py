@@ -86,6 +86,7 @@ class Match(Base):
 
     __table_args__ = (
         Index("ix_matches_played_at", "played_at"),
+        Index("ix_matches_status", "status"),
     )
 
 
@@ -202,3 +203,21 @@ class SeasonSnapshot(Base):
 
     season = relationship("Season")
     player = relationship("Player")
+
+
+class ClaimRequest(Base):
+    __tablename__ = "claim_requests"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    player_id = Column(UUID(as_uuid=True), ForeignKey("players.id", ondelete="CASCADE"), nullable=False)
+    discord_id = Column(String(32), nullable=False)
+    discord_name = Column(String(64), nullable=False)
+    status = Column(String(16), nullable=False, default="pending", server_default="pending")
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+    resolved_at = Column(DateTime(timezone=True), nullable=True)
+    resolved_by = Column(String(64), nullable=True)
+
+    __table_args__ = (
+        Index("ix_claim_requests_status", "status"),
+        Index("ix_claim_requests_discord_id", "discord_id"),
+    )

@@ -105,10 +105,17 @@ class TestReportedPlayerIdentity:
 class TestAvatarUrl:
     async def test_valid_url_is_stored(self, client, admin_headers):
         p = await _player(client, admin_headers, "avatar-ok")
+        url = "https://cdn.discordapp.com/avatars/1/abc.png"
         r = await client.post(f"/api/players/{p['id']}/avatar",
-                              json={"url": "https://cdn.example.com/a.png"}, headers=admin_headers)
+                              json={"url": url}, headers=admin_headers)
         assert r.status_code == 200, r.text
-        assert r.json()["avatar_url"] == "https://cdn.example.com/a.png"
+        assert r.json()["avatar_url"] == url
+
+    async def test_external_host_is_rejected(self, client, admin_headers):
+        p = await _player(client, admin_headers, "avatar-host")
+        for url in ("https://cdn.example.com/a.png", "https://example.test/a.png", "http://cdn.discordapp.com/a.png"):
+            r = await client.post(f"/api/players/{p['id']}/avatar", json={"url": url}, headers=admin_headers)
+            assert r.status_code == 400, (url, r.status_code, r.text)
 
     async def test_attribute_breaking_url_is_rejected(self, client, admin_headers):
         p = await _player(client, admin_headers, "avatar-bad")
@@ -121,6 +128,8 @@ class TestRankFilter:
     async def test_band_edges_and_case(self, client, admin_headers, admin_allowlist):
         for name, target in (("bronze-v", 450), ("silver-v", 950), ("gold-v", 1450)):
             p = await _player(client, admin_headers, name)
+            # Unplayed accounts are hidden from the standings.
+            assert (await client.patch(f"/api/players/{p['id']}", json={"wins": 1}, headers=admin_headers)).status_code == 200
             delta = target - settings.starting_elo
             r = await client.post(f"/api/admin/players/{p['id']}/adjust-elo",
                                   json={"amount": delta, "reason": "band test"}, headers=admin_headers)
@@ -538,7 +547,7 @@ class TestDocsCsp:
 
 PNG = bytes.fromhex(
     "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
-    "0000000d4944415478da63f8cfc0f01f00050001ff9d5d9d2b0000000049454e44ae426082"
+    "0000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082"
 )
 
 
@@ -851,7 +860,7 @@ class TestPlayerMerge:
 
 
 class TestClaimExistingPlayer:
-    async def test_claim_links_account_and_keeps_history(self, client, admin_headers, admin_allowlist):
+    async def test_claim_requires_admin_approval_and_keeps_history(self, client, admin_headers, admin_allowlist):
         existing = await _player(client, admin_headers, "claim-keep")
         r = await client.post(f"/api/admin/players/{existing['id']}/adjust-elo",
                               json={"amount": 50, "reason": "seed"}, headers=admin_headers)
@@ -863,15 +872,28 @@ class TestClaimExistingPlayer:
         ac = AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
         ac.cookies.set("session", _make_session_cookie(settings.secret_key, {
             "user": {"id": "973001", "username": "claim-keep-2", "avatar": None, "is_admin": False},
-            "claim_candidate": existing["id"],
         }))
         try:
-            page = await ac.get("/claim")
-            assert page.status_code == 200 and "claim-keep" in page.text
             token = await _csrf(ac)
-            r = await ac.post("/api/players/claim", headers={"X-CSRF-Token": token})
+            r = await ac.post(f"/api/players/{existing['id']}/claim-request",
+                              headers={"X-CSRF-Token": token})
             assert r.status_code == 200, r.text
-            assert r.json()["player_id"] == existing["id"]
+            assert r.json()["status"] == "pending"
+            request_id = r.json()["request_id"]
+
+            # Nothing changes until an admin approves: no automatic takeover.
+            players = (await client.get("/api/players")).json()
+            assert {p["username"] for p in players} == {"claim-keep", "claim-keep-2"}, players
+
+            # Non-admins cannot approve their own claim.
+            assert (await ac.post(f"/api/admin/claim-requests/{request_id}/approve",
+                                  headers={"X-CSRF-Token": token})).status_code == 403
+
+            pending = (await client.get("/api/admin/claim-requests")).json()
+            assert [c["id"] for c in pending] == [request_id]
+
+            approve = await client.post(f"/api/admin/claim-requests/{request_id}/approve", headers=admin_headers)
+            assert approve.status_code == 200, approve.text
 
             players = (await client.get("/api/players")).json()
             assert {p["username"] for p in players} == {"claim-keep"}, players
@@ -882,7 +904,6 @@ class TestClaimExistingPlayer:
 
             prof = await ac.get("/profile")
             assert prof.status_code == 302 and prof.headers["location"].endswith(f"/player/{existing['id']}")
-            assert (await ac.get("/claim")).status_code == 302
         finally:
             await ac.aclose()
 
